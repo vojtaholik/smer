@@ -1,0 +1,4 @@
+interface:
+  display_name: "Read Slack"
+  short_description: "Read local Slack messages and threads"
+  default_prompt: "Use $read-slack to find and read the relevant Slack conversation."

@@ -3,9 +3,9 @@ import { URL } from "node:url";
 import type { SmerConfig, EventEnvelope, EventKind, ProjectRecord } from "./types.ts";
 import { EVENT_KINDS } from "./types.ts";
 import type { Store } from "./store.ts";
+import { MAX_EVENT_META_BYTES, MAX_EVENT_TEXT_BYTES, MAX_EVENT_TITLE_BYTES } from "./bounds.ts";
 
 const ALLOWED_FIELDS = new Set(["ts", "source", "kind", "project", "title", "text", "meta"]);
-const MAX_TEXT_BYTES = 64 * 1024;
 
 export class EventValidationError extends Error {
   constructor(message: string) {
@@ -46,14 +46,14 @@ export function validateEvent(input: unknown, strict = true): EventEnvelope {
 
   const title = raw.title === undefined || raw.title === null ? "" : String(raw.title);
   const text = raw.text === undefined || raw.text === null ? "" : String(raw.text);
-  if (Buffer.byteLength(title) > 4096) throw new EventValidationError("title exceeds 4KB");
-  if (Buffer.byteLength(text) > MAX_TEXT_BYTES) throw new EventValidationError("text exceeds 64KB");
+  if (Buffer.byteLength(title) > MAX_EVENT_TITLE_BYTES) throw new EventValidationError("title exceeds 4KB");
+  if (Buffer.byteLength(text) > MAX_EVENT_TEXT_BYTES) throw new EventValidationError("text exceeds 64KB");
 
   const meta = raw.meta === undefined ? {} : raw.meta;
   if (!meta || typeof meta !== "object" || Array.isArray(meta)) {
     throw new EventValidationError("meta must be a JSON object");
   }
-  if (Buffer.byteLength(JSON.stringify(meta)) > MAX_TEXT_BYTES) throw new EventValidationError("meta exceeds 64KB");
+  if (Buffer.byteLength(JSON.stringify(meta)) > MAX_EVENT_META_BYTES) throw new EventValidationError("meta exceeds 64KB");
 
   return { ts, source, kind, project, title, text, meta: meta as Record<string, unknown> };
 }
@@ -157,32 +157,76 @@ function escapeRegExp(value: string): string {
 }
 
 export function resolveProject(event: EventEnvelope, projects: ProjectRecord[]): string | null {
-  if (event.project) return event.project;
+  if (event.project) {
+    return resolveConfiguredProject(event.project, projects) ?? event.project;
+  }
+  const evidenceMatch = resolveProjectEvidence(
+    typeof event.meta.url === "string" ? event.meta : { ...event.meta, url: extractUrl(event.text) },
+    projects,
+  );
+  if (evidenceMatch) return evidenceMatch;
   const cwd = typeof event.meta.cwd === "string" ? event.meta.cwd : null;
-  const repo = typeof event.meta.repo === "string" ? event.meta.repo : null;
-  const url = typeof event.meta.url === "string" ? event.meta.url : extractUrl(event.text);
+  const haystack = `${event.title} ${event.text} ${cwd || ""}`.toLowerCase();
+  return strongestKeywordProject(haystack, projects);
+}
+
+export function resolveConfiguredProject(name: string | null | undefined, projects: ProjectRecord[]): string | null | undefined {
+  if (!name) return undefined;
+  const explicit = name.toLowerCase();
+  const exact = projects.filter((project) => project.name.toLowerCase() === explicit);
+  if (exact.length > 0) return agreedProjectName(exact);
+  const matches = projects.filter((project) =>
+    project.keywords.some((keyword) => keyword.toLowerCase() === explicit)
+  );
+  return matches.length > 0 ? agreedProjectName(matches) : undefined;
+}
+
+export function resolveProjectEvidence(meta: Record<string, unknown>, projects: ProjectRecord[]): string | null {
+  const cwd = typeof meta.cwd === "string" ? meta.cwd : null;
+  const repo = typeof meta.repo === "string" ? meta.repo : null;
+  const url = typeof meta.url === "string" ? meta.url : null;
 
   if (cwd) {
-    const match = projects.find((project) => cwd === project.path || cwd.startsWith(`${project.path}/`));
+    const match = projects
+      .filter((project) => cwd === project.path || cwd.startsWith(`${project.path}/`))
+      .sort((left, right) => right.path.length - left.path.length)[0];
     if (match) return match.name;
   }
   if (repo) {
     const normalized = normalizeRepo(repo);
-    const match = projects.find((project) => project.repo && normalizeRepo(project.repo) === normalized);
-    if (match) return match.name;
+    const match = agreedProjectName(projects.filter((project) => project.repo && normalizeRepo(project.repo) === normalized));
+    if (match) return match;
   }
   if (url) {
     try {
       const hostname = new URL(url).hostname.replace(/^www\./, "");
-      const match = projects.find((project) => project.domains.some((domain) => hostname === domain || hostname.endsWith(`.${domain}`)));
-      if (match) return match.name;
+      const match = agreedProjectName(
+        projects.filter((project) => project.domains.some((domain) => hostname === domain || hostname.endsWith(`.${domain}`))),
+      );
+      if (match) return match;
     } catch {
-      // Ignore malformed URLs and continue with keyword matching.
+      // Ignore malformed URLs.
     }
   }
+  return null;
+}
 
-  const haystack = `${event.title} ${event.text} ${cwd || ""}`.toLowerCase();
-  return projects.find((project) => project.keywords.some((keyword) => containsKeyword(haystack, keyword)))?.name || null;
+function agreedProjectName(projects: ProjectRecord[]): string | null {
+  const names = [...new Set(projects.map((project) => project.name))];
+  return names.length === 1 ? names[0] : null;
+}
+
+function strongestKeywordProject(haystack: string, projects: ProjectRecord[]): string | null {
+  const scores = new Map<string, number>();
+  for (const project of projects) {
+    for (const keyword of project.keywords) {
+      if (!containsKeyword(haystack, keyword)) continue;
+      scores.set(project.name, Math.max(scores.get(project.name) || 0, keyword.trim().length));
+    }
+  }
+  const strongest = Math.max(0, ...scores.values());
+  const names = [...scores].filter(([, score]) => score === strongest).map(([name]) => name);
+  return names.length === 1 ? names[0] : null;
 }
 
 function containsKeyword(haystack: string, keyword: string): boolean {

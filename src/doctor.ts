@@ -13,6 +13,12 @@ export interface DoctorCheck {
   details?: unknown;
 }
 
+export interface StorageUsage {
+  bytes: number;
+  files: number;
+  largest: { path: string; bytes: number } | null;
+}
+
 export function doctor(store: Store, config: SmerConfig): { healthy: boolean; checks: DoctorCheck[] } {
   const checks: DoctorCheck[] = [];
   const mode = statSync(store.home).mode & 0o777;
@@ -101,6 +107,22 @@ export function doctor(store: Store, config: SmerConfig): { healthy: boolean; ch
     message: `Approximate event data written in 24h: ${(Number(dailyBytes.bytes) / 1024 / 1024).toFixed(2)} MB (budget <20 MB)`,
   });
 
+  const sourceRoots = [
+    join(homedir(), ".claude", "projects"),
+    join(homedir(), ".codex", "sessions"),
+    join(homedir(), ".codex", "archived_sessions"),
+    join(homedir(), ".cursor", "projects"),
+  ];
+  const sourceLogs = sourceLogStorage(sourceRoots);
+  checks.push({
+    id: "source-log-storage",
+    status: sourceLogs.bytes >= 10 * 1024 ** 3 ? "warn" : "ok",
+    message: `${formatBytes(sourceLogs.bytes)} across ${sourceLogs.files} external agent log files; smer reads bounded slices and never deletes source history`,
+    details: sourceLogs.largest
+      ? { largest: sourceLogs.largest.path, largestBytes: sourceLogs.largest.bytes }
+      : undefined,
+  });
+
   const providerChecks = listProviders(store, config).filter((provider) => provider.enabled);
   const unhealthy = providerChecks.filter((provider) => !provider.healthy);
   const neverRun = providerChecks.filter((provider) => !provider.lastRun && !["shell", "chatgpt"].includes(provider.id));
@@ -135,6 +157,44 @@ export function doctor(store: Store, config: SmerConfig): { healthy: boolean; ch
   });
 
   return { healthy: !checks.some((check) => check.status === "fail"), checks };
+}
+
+export function sourceLogStorage(roots: string[]): StorageUsage {
+  const usage: StorageUsage = { bytes: 0, files: 0, largest: null };
+  const pending = [...roots];
+  while (pending.length) {
+    const path = pending.pop()!;
+    let entries;
+    try {
+      entries = readdirSync(path, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const child = join(path, entry.name);
+      if (entry.isDirectory()) {
+        pending.push(child);
+        continue;
+      }
+      if (!entry.isFile() || !/\.(?:jsonl|txt)$/i.test(entry.name)) continue;
+      try {
+        const bytes = statSync(child).size;
+        usage.bytes += bytes;
+        usage.files += 1;
+        if (!usage.largest || bytes > usage.largest.bytes) usage.largest = { path: child, bytes };
+      } catch {
+        // Source logs can rotate while diagnostics are running.
+      }
+    }
+  }
+  return usage;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+  return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
 }
 
 function findLikelySecrets(path: string): string[] {

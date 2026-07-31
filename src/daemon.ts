@@ -5,9 +5,19 @@ import type { Store } from "./store.ts";
 import { drainSpool } from "./spool.ts";
 import { runDueProviders } from "./providers/index.ts";
 
+const MAX_DAEMON_RSS_BYTES = 100 * 1024 * 1024;
+
+export function daemonMemoryAction(rssBytes: number): "continue" | "restart" {
+  return rssBytes >= MAX_DAEMON_RSS_BYTES ? "restart" : "continue";
+}
+
 export async function runDaemon(store: Store, config: SmerConfig): Promise<never> {
   const lockPath = join(store.home, "run", "daemon.pid");
   acquireLock(lockPath);
+  store.setSetting("daemon_heartbeat", String(Math.floor(Date.now() / 1000)));
+  store.setSetting("daemon_rss_bytes", String(process.memoryUsage.rss()));
+  store.setSetting("daemon_cpu_percent", "0");
+  store.setSetting("daemon_error", "");
   let running = false;
   let queued = false;
   let debounce: ReturnType<typeof setTimeout> | null = null;
@@ -32,9 +42,11 @@ export async function runDaemon(store: Store, config: SmerConfig): Promise<never
         Bun.gc(false);
         if (process.memoryUsage.rss() >= 80 * 1024 * 1024) Bun.gc(true);
       }
+      const sampledRss = process.memoryUsage.rss();
       store.setSetting("daemon_heartbeat", String(Math.floor(Date.now() / 1000)));
-      store.setSetting("daemon_rss_bytes", String(process.memoryUsage.rss()));
+      store.setSetting("daemon_rss_bytes", String(sampledRss));
       store.setSetting("daemon_cycle_ms", String(Math.round(performance.now() - started)));
+      store.setSetting("daemon_error", "");
       const sampledAt = performance.now();
       const elapsedMs = sampledAt - cpuSampleAt;
       if (elapsedMs >= 30_000) {
@@ -43,6 +55,14 @@ export async function runDaemon(store: Store, config: SmerConfig): Promise<never
         store.setSetting("daemon_cpu_percent", String((cpuMs / elapsedMs) * 100));
         cpuSample = nextCpu;
         cpuSampleAt = sampledAt;
+      }
+      if (daemonMemoryAction(sampledRss) === "restart") {
+        store.setSetting("daemon_last_restart", JSON.stringify({
+          reason: "rss-budget",
+          rssBytes: sampledRss,
+          at: Math.floor(Date.now() / 1000),
+        }));
+        setTimeout(() => process.kill(process.pid, "SIGTERM"), 0);
       }
     } catch (error) {
       store.setSetting("daemon_error", error instanceof Error ? error.message : String(error));

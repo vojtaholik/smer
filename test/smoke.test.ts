@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
@@ -12,15 +12,17 @@ import { scanWorkspaces } from "../src/providers/workspace.ts";
 import { BUILTIN_ADAPTERS, runProvider } from "../src/providers/index.ts";
 import { pollSlack } from "../src/providers/cloud.ts";
 import { importChatGPT, scanChatGPTInbox } from "../src/importers.ts";
-import { installAgentFiles, setup } from "../src/setup.ts";
-import { doctor } from "../src/doctor.ts";
+import { installAgentFiles, installGlobalAgentGuidance, setup } from "../src/setup.ts";
+import { doctor, sourceLogStorage } from "../src/doctor.ts";
 import { Database } from "bun:sqlite";
 import { scanAgentLogs, scanBrowsers, scanCursor, scanGit, scanGitWorkingState, importZshHistory } from "../src/providers/local.ts";
 import { scanFigma } from "../src/providers/figma.ts";
 import { evaluatePulse, runPulse } from "../src/monitor.ts";
 import { scanAssets } from "../src/providers/assets.ts";
 import { buildBrief, briefLimits } from "../src/brief.ts";
-import { AGENT_COMMANDS } from "../src/prompts.ts";
+import { AGENT_COMMANDS, GLOBAL_AGENT_GUIDANCE } from "../src/prompts.ts";
+import { parseSlackMessageUrl, parseSlackSince } from "../skills/read-slack/scripts/read-slack.ts";
+import { daemonMemoryAction } from "../src/daemon.ts";
 
 const homes: string[] = [];
 const projectRoot = join(import.meta.dir, "..");
@@ -66,6 +68,23 @@ describe("store and ingest", () => {
     expect(store.db.query("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
     expect(store.db.query("SELECT count(*) AS count FROM events_fts").get()).toEqual({ count: 0 });
     store.close();
+  });
+
+  // @lat: [[tests#Runtime Contract#Source Log Retention]]
+  test("audits external agent-log growth without reading or mutating content", () => {
+    const root = tempHome();
+    const nested = join(root, "nested");
+    mkdirSync(nested);
+    writeFileSync(join(root, "small.jsonl"), "small");
+    writeFileSync(join(nested, "largest.txt"), "a little larger");
+    writeFileSync(join(nested, "ignored.bin"), "not a source log");
+
+    expect(sourceLogStorage([root])).toEqual({
+      bytes: 20,
+      files: 2,
+      largest: { path: join(nested, "largest.txt"), bytes: 15 },
+    });
+    expect(readFileSync(join(nested, "largest.txt"), "utf8")).toBe("a little larger");
   });
 
   test("opens a legacy smem database without creating an empty replacement", () => {
@@ -134,6 +153,73 @@ describe("store and ingest", () => {
 
     const allText = store.db.query("SELECT group_concat(title || text || meta) AS value FROM events").get() as { value: string };
     expect(allText.value).not.toContain("must-never-reach-the-db");
+    store.close();
+  });
+
+  // @lat: [[tests#Provider Contracts#Canonical Project Attribution]]
+  test("canonicalizes repo packages and refuses ambiguous keyword attribution", async () => {
+    const home = tempHome();
+    const root = join(home, "work");
+    const repo = join(root, "workspace-shell");
+    const app = join(repo, "apps", "storefront");
+    const otherRepo = join(root, "other-shell");
+    const otherApp = join(otherRepo, "apps", "storefront");
+    const designProject = join(root, "project-course-builder-redesign");
+    mkdirSync(app, { recursive: true });
+    mkdirSync(otherApp, { recursive: true });
+    mkdirSync(designProject, { recursive: true });
+    expect(Bun.spawnSync(["git", "init", repo], { stdout: "ignore", stderr: "pipe" }).exitCode).toBe(0);
+    expect(Bun.spawnSync(["git", "init", otherRepo], { stdout: "ignore", stderr: "pipe" }).exitCode).toBe(0);
+    writeFileSync(join(repo, "package.json"), JSON.stringify({ name: "workspace-shell" }));
+    writeFileSync(join(app, "package.json"), JSON.stringify({ name: "@acme/storefront" }));
+    writeFileSync(join(otherRepo, "package.json"), JSON.stringify({ name: "other-shell" }));
+    writeFileSync(join(otherApp, "package.json"), JSON.stringify({ name: "@else/storefront" }));
+    writeFileSync(join(designProject, "package.json"), JSON.stringify({ name: "project-course-builder-redesign" }));
+    mkdirSync(join(app, ".vercel"));
+    mkdirSync(join(otherApp, ".vercel"));
+    writeFileSync(join(app, ".vercel", "project.json"), JSON.stringify({ projectName: "acme-storefront" }));
+    writeFileSync(join(otherApp, ".vercel", "project.json"), JSON.stringify({ projectName: "else-storefront" }));
+
+    const config = { ...defaultConfig(), devRoots: [root] };
+    const store = new Store(home);
+    ingestEvent(store, config, event({ kind: "note", title: "pre-discovery app note", meta: { cwd: realpathSync(app) } }));
+    ingestEvent(store, config, event({ kind: "note", title: "pre-discovery unscoped note" }));
+    const first = await scanWorkspaces(store, config);
+    const appPath = realpathSync(app);
+    const otherAppPath = realpathSync(otherApp);
+    expect(first.projects.filter((project) => project.name === "storefront")).toHaveLength(2);
+    expect(searchEvents(store, '"pre-discovery app note"')[0]?.project).toBe("storefront");
+    expect(searchEvents(store, '"pre-discovery unscoped note"')[0]?.project).toBeNull();
+    const design = store.projects().find((project) => project.path === realpathSync(designProject))!;
+    store.upsertProject({ ...design, name: "course-builder" });
+    ingestEvent(store, config, event({ kind: "note", project: "storefront", title: "historical app note", meta: { cwd: appPath } }));
+    ingestEvent(store, config, event({ kind: "note", project: "storefront", title: "other historical app note", meta: { cwd: otherAppPath } }));
+    ingestEvent(store, config, event({ kind: "note", project: "storefront", title: "ambiguous historical note" }));
+
+    expect(Bun.spawnSync([
+      "git", "-C", repo, "remote", "add", "origin", "https://github.com/acme/course-builder.git",
+    ], { stdout: "ignore", stderr: "pipe" }).exitCode).toBe(0);
+    expect(Bun.spawnSync([
+      "git", "-C", otherRepo, "remote", "add", "origin", "https://github.com/else/other-builder.git",
+    ], { stdout: "ignore", stderr: "pipe" }).exitCode).toBe(0);
+    const second = await scanWorkspaces(store, config);
+    expect(second.projects.filter((project) => project.name === "course-builder")).toHaveLength(3);
+    expect(second.projects.filter((project) => project.name === "other-builder")).toHaveLength(2);
+    expect(second.projects.find((project) => project.path === realpathSync(designProject))?.name).toBe("course-builder");
+    expect(second.reattributedEvents).toBeGreaterThanOrEqual(6);
+    expect(searchEvents(store, '"historical app note"')[0]?.project).toBe("course-builder");
+    expect(searchEvents(store, '"other historical app note"')[0]?.project).toBe("other-builder");
+    expect(searchEvents(store, '"ambiguous historical note"')[0]?.project).toBeNull();
+    expect((await scanWorkspaces(store, config)).reattributedEvents).toBe(0);
+    expect(ingestEvent(store, config, event({ kind: "note", title: "cwd signal", meta: { cwd: appPath } }), { dryRun: true }).event.project).toBe("course-builder");
+    expect(ingestEvent(store, config, event({ kind: "note", project: "acme-storefront", title: "explicit package alias" }), { dryRun: true }).event.project).toBe("course-builder");
+    expect(ingestEvent(store, config, event({ kind: "note", title: "acme-storefront release" }), { dryRun: true }).event.project).toBe("course-builder");
+
+    store.upsertProject({ name: "one", path: join(home, "one"), domains: [], keywords: ["shared-signal"] });
+    store.upsertProject({ name: "two", path: join(home, "two"), domains: [], keywords: ["shared-signal"] });
+    store.upsertProject({ name: "shared-signal", path: join(home, "canonical"), domains: [], keywords: [] });
+    expect(ingestEvent(store, config, event({ kind: "note", project: "shared-signal", title: "explicit canonical project" }), { dryRun: true }).event.project).toBe("shared-signal");
+    expect(ingestEvent(store, config, event({ kind: "note", title: "shared-signal investigation" }), { dryRun: true }).event.project).toBeNull();
     store.close();
   });
 
@@ -339,6 +425,59 @@ describe("providers, imports, setup, and CLI", () => {
     store.close();
   });
 
+  // @lat: [[tests#Provider Contracts#Bounded Agent Artifacts]]
+  test("bounds multibyte agent summaries by UTF-8 bytes", () => {
+    const home = tempHome();
+    const logs = join(home, "logs");
+    mkdirSync(logs, { recursive: true });
+    const path = join(logs, "unicode-session.jsonl");
+    writeFileSync(path, JSON.stringify({
+      timestamp: "2026-07-29T12:00:00Z",
+      session_id: "unicode-session",
+      type: "user",
+      message: { role: "user", content: [{ text: `Review this ${"🧠".repeat(40_000)}` }] },
+    }));
+    const old = new Date(Date.now() - 11 * 60_000);
+    utimesSync(path, old, old);
+
+    const store = new Store(home);
+    const result = scanAgentLogs(store, defaultConfig(), "claude-code", [logs], (file) => file.endsWith(".jsonl"), 0);
+    const captured = timeline(store, { since: 1, source: "claude-code" }).flatMap((block) => block.events)[0];
+    expect(result).toMatchObject({ scanned: 1, inserted: 1, warnings: [] });
+    expect(Buffer.byteLength(captured.text)).toBeLessThanOrEqual(64 * 1024);
+    expect(captured.meta).toMatchObject({ truncated: true, summarized: true });
+    store.close();
+  });
+
+  // @lat: [[tests#Provider Contracts#Agent Artifact Failure Isolation]]
+  test("isolates one unreadable agent artifact without wedging the provider", () => {
+    const home = tempHome();
+    const logs = join(home, "logs");
+    mkdirSync(logs, { recursive: true });
+    const bad = join(logs, "a-bad.jsonl");
+    const good = join(logs, "b-good.jsonl");
+    writeFileSync(bad, "{}");
+    writeFileSync(good, JSON.stringify({
+      timestamp: "2026-07-29T12:00:00Z",
+      session_id: "good-session",
+      type: "user",
+      message: { role: "user", content: [{ text: "Healthy artifact survived" }] },
+    }));
+    const old = new Date(Date.now() - 11 * 60_000);
+    utimesSync(bad, old, old);
+    utimesSync(good, old, old);
+
+    const store = new Store(home);
+    const result = scanAgentLogs(store, defaultConfig(), "claude-code", [logs], (file) => {
+      if (file === bad) throw new Error("fixture artifact failure");
+      return file.endsWith(".jsonl");
+    }, 0);
+    expect(result).toMatchObject({ scanned: 1, inserted: 1 });
+    expect(result.warnings).toContain(`${bad}: fixture artifact failure`);
+    expect(searchEvents(store, '"Healthy artifact survived"')).toHaveLength(1);
+    store.close();
+  });
+
   test("harvests Cursor JSONL and plain-text transcripts with project attribution", () => {
     const home = tempHome();
     const project = join(home, "cursor-project");
@@ -408,35 +547,154 @@ describe("providers, imports, setup, and CLI", () => {
     store.close();
   });
 
-  test("polls Slack channels incrementally with API pagination", async () => {
+  // @lat: [[tests#Provider Contracts#Slack User Context]]
+  test("polls accessible Slack user conversations with authors, threads, and pagination", async () => {
     const home = tempHome();
     const store = new Store(home);
     const config = defaultConfig();
-    config.cloud.slack = { endpoint: "https://slack.test/api", channels: "engineering" };
+    config.cloud.slack = { endpoint: "https://slack.test/api", token_type: "user" };
     const now = Math.floor(Date.now() / 1000);
+    const threadTs = `${now - 20}.000001`;
+    let requestedTypes = "";
+    let usersListAttempts = 0;
     const originalFetch = globalThis.fetch;
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       const url = new URL(String(input));
+      if (url.pathname.endsWith("users.list")) {
+        usersListAttempts += 1;
+        if (usersListAttempts === 1) {
+          return Response.json({ ok: false, error: "ratelimited" }, { status: 429, headers: { "retry-after": "0" } });
+        }
+        return Response.json({
+          ok: true,
+          members: [
+            { id: "U1", profile: { display_name: "Ada" } },
+            { id: "U2", profile: { real_name: "Lin" } },
+          ],
+          response_metadata: { next_cursor: "" },
+        });
+      }
       if (url.pathname.endsWith("conversations.list")) {
-        return Response.json({ ok: true, channels: [{ id: "C1", name: "engineering", is_member: true }], response_metadata: { next_cursor: "" } });
+        requestedTypes = url.searchParams.get("types") || "";
+        return Response.json({
+          ok: true,
+          channels: [
+            { id: "C1", name: "engineering", is_member: false },
+            { id: "G1", name: "leadership", is_private: true, is_member: true },
+            { id: "D1", is_im: true, user: "U2" },
+          ],
+          response_metadata: { next_cursor: "" },
+        });
+      }
+      if (url.pathname.endsWith("conversations.replies")) {
+        return Response.json({
+          ok: true,
+          messages: [
+            { ts: threadTs, user: "U1", text: "Review the provider pagination" },
+            { ts: `${now - 5}.000005`, thread_ts: threadTs, user: "U2", text: "Thread context is captured" },
+          ],
+          response_metadata: { next_cursor: "" },
+        });
+      }
+      const channel = url.searchParams.get("channel");
+      if (channel === "G1") {
+        return Response.json({
+          ok: true,
+          messages: [{ ts: `${now - 15}.000003`, user: "U1", text: "Private launch context" }],
+          response_metadata: { next_cursor: "" },
+        });
+      }
+      if (channel === "D1") {
+        return Response.json({
+          ok: true,
+          messages: [{ ts: `${now - 12}.000004`, user: "U2", text: "Direct follow up" }],
+          response_metadata: { next_cursor: "" },
+        });
       }
       const secondPage = url.searchParams.get("cursor") === "page-2";
       return Response.json({
         ok: true,
         messages: secondPage
           ? [{ ts: `${now - 10}.000002`, user: "U2", text: "Shipped the Slack collector" }]
-          : [{ ts: `${now - 20}.000001`, user: "U1", text: "Review the provider pagination" }],
+          : [{
+            ts: threadTs,
+            user: "U1",
+            text: "Review the provider pagination <https://example.test/plan|plan>",
+            reply_count: 1,
+            reactions: [{ name: "eyes", count: 2 }],
+          }],
         response_metadata: { next_cursor: secondPage ? "" : "page-2" },
       });
     }) as typeof fetch;
     try {
-      const first = await pollSlack(store, config, "xoxb-test-token");
+      const first = await pollSlack(store, config, "xoxp-test-token");
       store.setProviderState({ id: "slack", adapter: "api-poll", enabled: true, healthy: true, lastRun: now, cursor: first.cursor || null, error: null });
-      const second = await pollSlack(store, config, "xoxb-test-token");
-      expect(first).toMatchObject({ scanned: 2, inserted: 2 });
-      expect(second.duplicates).toBe(2);
-      expect(JSON.parse(first.cursor || "{}")).toEqual({ C1: `${now - 10}.000002` });
+      const second = await pollSlack(store, config, "xoxp-test-token");
+      expect(requestedTypes).toBe("public_channel,private_channel,im,mpim");
+      expect(usersListAttempts).toBe(3);
+      expect(first).toMatchObject({ scanned: 5, inserted: 5 });
+      expect(second.duplicates).toBe(5);
+      expect(JSON.parse(first.cursor || "{}")).toEqual({
+        C1: `${now - 5}.000005`,
+        G1: `${now - 15}.000003`,
+        D1: `${now - 12}.000004`,
+      });
       expect(searchEvents(store, "Slack collector")).toHaveLength(1);
+      expect(searchEvents(store, '"Private launch context"')[0]).toMatchObject({
+        meta: { channel: "leadership", channel_type: "private_channel", user_name: "Ada" },
+      });
+      expect(searchEvents(store, '"Direct follow up"')[0]?.title).toContain("@Lin · Lin");
+      expect(searchEvents(store, '"Thread context is captured"')[0]).toMatchObject({
+        meta: { channel: "engineering", thread_ts: threadTs, is_thread_reply: true, user_name: "Lin" },
+      });
+      expect(searchEvents(store, '"provider pagination"')[0]).toMatchObject({
+        meta: { reactions: [{ name: "eyes", count: 2 }], links: ["https://example.test/plan"] },
+      });
+    } finally {
+      globalThis.fetch = originalFetch;
+      store.close();
+    }
+  });
+
+  // @lat: [[tests#Provider Contracts#Bounded Slack Sweep]]
+  test("advances Slack coverage in bounded conversation batches", async () => {
+    const home = tempHome();
+    const store = new Store(home);
+    const config = defaultConfig();
+    config.cloud.slack = { endpoint: "https://slack.test/api", token_type: "user" };
+    const conversations = Array.from({ length: 55 }, (_, index) => ({
+      id: `C${String(index).padStart(2, "0")}`,
+      name: `channel-${index}`,
+    }));
+    let historyRequests = 0;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith("users.list")) {
+        return Response.json({ ok: true, members: [], response_metadata: { next_cursor: "" } });
+      }
+      if (url.pathname.endsWith("conversations.list")) {
+        return Response.json({ ok: true, channels: conversations, response_metadata: { next_cursor: "" } });
+      }
+      historyRequests += 1;
+      return Response.json({ ok: true, messages: [], response_metadata: { next_cursor: "" } });
+    }) as typeof fetch;
+    try {
+      const first = await pollSlack(store, config, "xoxp-test-token");
+      expect(Object.keys(JSON.parse(first.cursor || "{}"))).toHaveLength(50);
+      expect(first.warnings).toHaveLength(1);
+      store.setProviderState({
+        id: "slack",
+        adapter: "api-poll",
+        enabled: true,
+        healthy: true,
+        lastRun: Math.floor(Date.now() / 1000),
+        cursor: first.cursor || null,
+        error: null,
+      });
+      const second = await pollSlack(store, config, "xoxp-test-token");
+      expect(Object.keys(JSON.parse(second.cursor || "{}"))).toHaveLength(55);
+      expect(historyRequests).toBe(55);
     } finally {
       globalThis.fetch = originalFetch;
       store.close();
@@ -627,9 +885,10 @@ describe("providers, imports, setup, and CLI", () => {
     const root = join(home, "workspace");
     mkdirSync(join(root, "sample", ".git"), { recursive: true });
     const store = new Store(home);
-    const result = await setup(store, { devRoots: [root], launchd: false, backfill: false, installShell: false });
+    const result = await setup(store, { devRoots: [root], launchd: false, backfill: false, installShell: false, agentHome: home });
     expect(result.launchAgent).toBeNull();
     expect(result.shellHook.installed).toBe(false);
+    expect(result.agentGuidance.map((item) => item.action)).toEqual(["created", "created"]);
     expect(await Bun.file(join(home, "commands", "mine.md")).exists()).toBe(true);
     expect(await Bun.file(join(home, "commands", "digest.md")).text()).toContain("smer brief --since 1d --json");
     expect(lstatSync(join(home, "commands", "digest.md")).isSymbolicLink()).toBe(true);
@@ -638,6 +897,26 @@ describe("providers, imports, setup, and CLI", () => {
     const health = doctor(store, loadConfig(home));
     expect(health.healthy).toBe(true);
     store.close();
+  });
+
+  // @lat: [[tests#Verification#Import And Setup#Global Agent Guidance]]
+  test("global agent guidance is scoped, non-destructive, and idempotent", () => {
+    const home = tempHome();
+    const codex = join(home, ".codex", "AGENTS.md");
+    mkdirSync(join(home, ".codex"), { recursive: true });
+    writeFileSync(codex, "# My instructions\n\nKeep this.\n");
+
+    expect(installGlobalAgentGuidance(home).map((item) => item.action)).toEqual(["added", "created"]);
+    expect(readFileSync(codex, "utf8")).toContain("Keep this.");
+    expect(readFileSync(codex, "utf8")).toContain("When unsure whether recent context matters, check smer.");
+    expect(readFileSync(join(home, ".claude", "CLAUDE.md"), "utf8")).toContain("Use the `read-slack` skill");
+    expect(installGlobalAgentGuidance(home).map((item) => item.action)).toEqual(["unchanged", "unchanged"]);
+
+    const customized = readFileSync(codex, "utf8").replace("Keep retrieval narrow", "Keep retrieval extremely narrow");
+    writeFileSync(codex, customized);
+    expect(installGlobalAgentGuidance(home)[0].action).toBe("updated");
+    expect(readFileSync(codex, "utf8")).toContain(GLOBAL_AGENT_GUIDANCE);
+    expect(readFileSync(codex, "utf8")).toContain("Keep this.");
   });
 
   // @lat: [[tests#Verification#Import And Setup#Agent Command Links]]
@@ -659,6 +938,28 @@ describe("providers, imports, setup, and CLI", () => {
     expect(copied.mode).toBe("copied");
     expect(lstatSync(join(copiedHome, "commands", "digest.md")).isSymbolicLink()).toBe(false);
     expect(readFileSync(join(copiedHome, "commands", "digest.md"), "utf8")).toBe(AGENT_COMMANDS["digest.md"]);
+  });
+
+  // @lat: [[tests#Verification#Import And Setup#Shared Slack Retrieval Skill]]
+  test("ships a shared read-only Slack skill with deterministic link parsing", () => {
+    expect(parseSlackMessageUrl(
+      "https://workspace.slack.com/archives/C123/p1785443302000123?thread_ts=1785443200.123456",
+    )).toEqual({
+      channel: "C123",
+      targetTs: "1785443302.000123",
+      threadTs: "1785443200.123456",
+    });
+    expect(parseSlackSince("7d", 2_000_000)).toBe(1_395_200);
+    const skill = readFileSync(join(projectRoot, "skills", "read-slack", "SKILL.md"), "utf8");
+    expect(skill).toContain("even when they do not mention smer or this skill");
+    expect(skill).toContain("Stay read-only");
+    const help = Bun.spawnSync([
+      "bun",
+      join(projectRoot, "skills", "read-slack", "scripts", "read-slack.ts"),
+      "--help",
+    ]);
+    expect(help.exitCode).toBe(0);
+    expect(help.stdout.toString()).toContain("--channel NAME_OR_ID");
   });
 
   // @lat: [[tests#Runtime Contract#Conditional Pulse]]
@@ -697,6 +998,61 @@ describe("providers, imports, setup, and CLI", () => {
     store.close();
   });
 
+  // @lat: [[tests#Runtime Contract#Health Notification State]]
+  test("notifies once per health incident, reminds later, and reports recovery", () => {
+    const home = tempHome();
+    const store = new Store(home);
+    const config = { ...defaultConfig(), enabledProviders: ["git"] };
+    const now = Math.floor(Date.now() / 1000);
+    store.setSetting("daemon_heartbeat", String(now));
+    store.setProviderState({
+      id: "git",
+      adapter: "log-tail",
+      enabled: true,
+      healthy: false,
+      lastRun: now,
+      cursor: null,
+      error: "fixture failure",
+    });
+
+    const first = runPulse(store, config, { now });
+    expect(first).toMatchObject({ notify: true, title: "smer needs attention" });
+    store.setSetting("daemon_heartbeat", String(now + 5 * 60));
+    const repeated = runPulse(store, config, { now: now + 5 * 60 });
+    expect(repeated).toMatchObject({ notify: false, title: "smer needs attention" });
+    store.setSetting("daemon_heartbeat", String(now + 6 * 60 * 60));
+    const reminder = runPulse(store, config, { now: now + 6 * 60 * 60 });
+    expect(reminder).toMatchObject({ notify: true, title: "smer needs attention" });
+
+    store.setSetting("daemon_heartbeat", String(now + 6 * 60 * 60 + 5 * 60));
+    store.setProviderState({
+      id: "git",
+      adapter: "log-tail",
+      enabled: true,
+      healthy: true,
+      lastRun: now + 6 * 60 * 60 + 5 * 60,
+      cursor: null,
+      error: null,
+    });
+    const recovered = runPulse(store, config, { now: now + 6 * 60 * 60 + 5 * 60 });
+    expect(recovered).toMatchObject({
+      notify: true,
+      title: "smer recovered",
+      healthIssues: [],
+      message: "all capture providers and the daemon are healthy",
+    });
+    store.setSetting("daemon_heartbeat", String(now + 6 * 60 * 60 + 10 * 60));
+    const quiet = runPulse(store, config, { now: now + 6 * 60 * 60 + 10 * 60 });
+    expect(quiet.notify).toBe(false);
+
+    const staleStore = new Store(tempHome());
+    staleStore.setSetting("daemon_heartbeat", String(now - 10 * 60));
+    expect(runPulse(staleStore, { ...config, enabledProviders: [] }, { now }).notify).toBe(true);
+    expect(runPulse(staleStore, { ...config, enabledProviders: [] }, { now: now + 5 * 60 }).notify).toBe(false);
+    staleStore.close();
+    store.close();
+  });
+
   test("CLI returns ADR-001 envelopes", () => {
     const home = tempHome();
     const cli = join(projectRoot, "src", "cli.ts");
@@ -718,6 +1074,10 @@ describe("providers, imports, setup, and CLI", () => {
     const cli = join(projectRoot, "src", "cli.ts");
     const config = { ...defaultConfig(), devRoots: [home], enabledProviders: ["shell"] };
     saveConfig(home, config);
+    const seeded = new Store(home);
+    seeded.setSetting("daemon_cpu_percent", "9");
+    seeded.setSetting("daemon_error", "old daemon failure");
+    seeded.close();
     const daemon = Bun.spawn(["bun", cli, "daemon", "--home", home, "--quiet"], {
       stdout: "pipe",
       stderr: "pipe",
@@ -740,10 +1100,19 @@ describe("providers, imports, setup, and CLI", () => {
       expect(performance.now() - started).toBeLessThan(5000);
       const sampled = new Store(home);
       expect(Number(sampled.setting("daemon_rss_bytes"))).toBeLessThan(100 * 1024 * 1024);
+      expect(sampled.setting("daemon_cpu_percent")).toBe("0");
+      expect(sampled.setting("daemon_error")).toBe("");
       sampled.close();
     } finally {
       daemon.kill("SIGTERM");
       await daemon.exited;
     }
   }, 10_000);
+
+  // @lat: [[tests#Runtime Contract#Bounded Daemon Generations]]
+  test("restarts a daemon generation at the RSS ceiling", () => {
+    expect(daemonMemoryAction(99 * 1024 * 1024)).toBe("continue");
+    expect(daemonMemoryAction(100 * 1024 * 1024)).toBe("restart");
+    expect(daemonMemoryAction(160 * 1024 * 1024)).toBe("restart");
+  });
 });

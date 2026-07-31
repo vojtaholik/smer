@@ -5,6 +5,7 @@ import { listProviders } from "./providers/index.ts";
 
 const ESC = "\x1b[";
 const DEFAULT_PULSE_SECONDS = 5 * 60;
+const HEALTH_REMINDER_SECONDS = 6 * 60 * 60;
 
 export interface PulseResult {
   notify: boolean;
@@ -52,9 +53,32 @@ export function runPulse(
   const now = options.now || Math.floor(Date.now() / 1000);
   const previous = Number(store.setting("pulse_last_run"));
   const result = evaluatePulse(store, config, now, previous ? previous + 1 : now - DEFAULT_PULSE_SECONDS);
+  const previousHealth = store.setting("pulse_health_signature") || "[]";
+  const currentHealth = JSON.stringify(result.healthIssues.map(healthIssueIdentity));
+  const lastHealthNotice = Number(store.setting("pulse_health_notified_at") || 0);
+  const hadHealth = previousHealth !== "[]";
+  const hasHealth = result.healthIssues.length > 0;
+
+  if (hasHealth) {
+    const changed = currentHealth !== previousHealth;
+    const reminderDue = !lastHealthNotice || now - lastHealthNotice >= HEALTH_REMINDER_SECONDS;
+    if (!changed && !reminderDue && result.notableCount === 0) result.notify = false;
+    if (result.notify) store.setSetting("pulse_health_notified_at", String(now));
+  } else if (hadHealth) {
+    result.notify = true;
+    result.title = "smer recovered";
+    result.message = "all capture providers and the daemon are healthy";
+    store.setSetting("pulse_health_notified_at", "0");
+  }
+  store.setSetting("pulse_health_signature", currentHealth);
   store.setSetting("pulse_last_run", String(now));
   if (options.notify && result.notify) sendNotification(result.title, result.message);
   return result;
+}
+
+function healthIssueIdentity(issue: string): string {
+  if (issue.startsWith("daemon heartbeat is")) return "daemon-heartbeat";
+  return issue;
 }
 
 export async function runWatch(store: Store, config: SmerConfig, options: EventQuery & { intervalMs?: number } = {}): Promise<void> {

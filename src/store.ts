@@ -226,6 +226,59 @@ export class Store {
     }));
   }
 
+  *eventProjects(batchSize = 500): Generator<{ id: number; project: string | null; meta: Record<string, unknown> }> {
+    const query = this.db.query(`
+      SELECT id, project, meta
+      FROM events
+      WHERE id > $afterId
+      ORDER BY id
+      LIMIT $limit
+    `);
+    let afterId = 0;
+    while (true) {
+      const rows = query.all({ afterId, limit: batchSize }) as Array<{ id: number; project: string | null; meta: string }>;
+      if (rows.length === 0) return;
+      for (const row of rows) {
+        afterId = Number(row.id);
+        yield { id: afterId, project: row.project, meta: parseMeta(row.meta) };
+      }
+      Bun.gc(false);
+    }
+  }
+
+  relabelEventIds(projects: Map<number, string | null>): number {
+    const relabel = this.db.transaction((entries: Array<[number, string | null]>) => {
+      const update = this.db.query("UPDATE events SET project = $project WHERE id = $id AND project IS NOT $project");
+      let changed = 0;
+      for (const [id, project] of entries) changed += Number(update.run({ id, project }).changes);
+      return changed;
+    });
+    return relabel([...projects.entries()]);
+  }
+
+  relabelEventProjects(aliases: Map<string, string>): number {
+    const relabel = this.db.transaction((entries: Array<[string, string]>) => {
+      const changes = entries.filter(([previous, next]) => previous !== next);
+      if (changes.length === 0) return 0;
+      const params: Record<string, string> = {};
+      const cases = changes.map(([previous, next], index) => {
+        params[`previous${index}`] = previous;
+        params[`next${index}`] = next;
+        return `WHEN $previous${index} THEN $next${index}`;
+      });
+      const previousNames = changes.map((_, index) => `$previous${index}`).join(", ");
+      const assignment = `CASE project ${cases.join(" ")} ELSE project END`;
+      const changed = this.db
+        .query(`UPDATE events SET project = ${assignment} WHERE project IN (${previousNames})`)
+        .run(params).changes;
+      this.db
+        .query(`UPDATE redaction_keys SET project = ${assignment} WHERE project IN (${previousNames})`)
+        .run(params);
+      return Number(changed);
+    });
+    return relabel([...aliases.entries()]);
+  }
+
   addRedactionKey(name: string, project?: string): void {
     this.db
       .query(`
@@ -326,13 +379,17 @@ function parseStringArray(value: unknown): string[] {
   }
 }
 
-export function hydrateEvent(row: Record<string, unknown>): StoredEvent {
-  let meta: Record<string, unknown> = {};
+function parseMeta(value: unknown): Record<string, unknown> {
   try {
-    meta = JSON.parse(String(row.meta || "{}"));
+    const parsed = JSON.parse(String(value || "{}"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
   } catch {
-    meta = {};
+    return {};
   }
+}
+
+export function hydrateEvent(row: Record<string, unknown>): StoredEvent {
+  const meta = parseMeta(row.meta);
   delete meta._fingerprint;
   return {
     id: Number(row.id),

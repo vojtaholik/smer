@@ -229,8 +229,11 @@ async function main(): Promise<void> {
         const name = args.positionals.shift();
         if (!name) throw new Error("Project name is required");
         if (!/^[A-Za-z0-9._-]{1,100}$/.test(name)) throw new Error("Project name may contain only letters, numbers, ., _, and -");
-        const current = store.projects().find((project) => project.name === name);
-        const path = stringFlag(args, "path") ? resolve(stringFlag(args, "path")!) : current?.path;
+        const requestedPath = stringFlag(args, "path") ? resolve(stringFlag(args, "path")!) : null;
+        const current = requestedPath
+          ? store.projects().find((project) => project.path === requestedPath)
+          : store.projects().find((project) => project.name === name);
+        const path = requestedPath || current?.path;
         if (!path) throw new Error("--path is required for a new project");
         const project = {
           name,
@@ -413,6 +416,10 @@ async function providerCommand(store: Store, config: ReturnType<typeof loadConfi
     config.cloud[id] = {
       ...(config.cloud[id] || {}),
       keychain: service,
+      ...(id === "slack" && boolFlag(args, "user-token") ? {
+        token_type: "user",
+        types: stringFlag(args, "types") || "public_channel,private_channel,im,mpim",
+      } : {}),
       ...(stringFlag(args, "endpoint") ? { endpoint: stringFlag(args, "endpoint")! } : {}),
       ...(stringFlag(args, "username") ? { username: stringFlag(args, "username")! } : {}),
       ...(stringFlag(args, "team-id") ? { team_id: stringFlag(args, "team-id")! } : {}),
@@ -667,7 +674,7 @@ function printDoctor(result: ReturnType<typeof doctor>): void {
 }
 
 function printWorkspace(result: Awaited<ReturnType<typeof scanWorkspaces>>): void {
-  console.log(`${result.projects.length} projects found; ${result.newProjects.length} new; ${result.redactionKeys} env key names observed`);
+  console.log(`${result.projects.length} projects found; ${result.newProjects.length} new; ${result.reattributedEvents} events reattributed; ${result.redactionKeys} env key names observed`);
   for (const project of result.projects) console.log(`  ${project.name.padEnd(20)} ${project.path}`);
   for (const suggestion of result.providerSuggestions) console.log(`  suggest ${suggestion.provider} for ${suggestion.project} (${suggestion.evidence.join(", ")})`);
 }
@@ -676,6 +683,7 @@ function printSetup(result: Awaited<ReturnType<typeof setup>>): void {
   console.log(`smer is ready at ${result.home}`);
   console.log(`${result.workspace.projects.length} projects discovered`);
   for (const item of result.backfill) console.log(`${item.provider}: ${item.inserted} events imported`);
+  for (const item of result.agentGuidance) console.log(`${item.agent} guidance ${item.action}: ${item.path}`);
   console.log(result.shellHook.installed ? "zsh hook installed" : `zsh hook available: ${result.shellHook.line}`);
   console.log(result.launchAgent ? `daemon installed: ${result.launchAgent}` : "daemon install skipped");
 }
@@ -705,6 +713,7 @@ Usage:
   smer emit --source ID --kind KIND --title TEXT [--text TEXT] [--spool]
   smer pause 1h | smer resume
   smer providers [list|run ID|enable ID|disable ID|add ID]
+  smer providers add slack --user-token [--channels NAME,...]
   smer workspace scan [ROOT]
   smer projects [list|map NAME --path PATH --domain DOMAIN --keyword WORD]
   smer backfill [all|shell|git|claude-code|codex|cursor|figma|assets|browser]

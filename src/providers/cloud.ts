@@ -4,6 +4,9 @@ import { contentHash, ingestEvent } from "../events.ts";
 import type { ProviderRunResult } from "./local.ts";
 
 type JsonRecord = Record<string, unknown>;
+const SLACK_CONVERSATIONS_PER_RUN = 50;
+const SLACK_REQUEST_TIMEOUT_MS = 15_000;
+const SLACK_RATE_LIMIT_RETRIES = 1;
 
 export async function pollCloudProvider(
   id: "vercel" | "github" | "inngest" | "fal" | "slack",
@@ -28,6 +31,8 @@ export async function pollSlack(
   if (!token) throw new Error(`Slack token missing from Keychain (service: ${credential.services.join(" or ")})`);
 
   const baseUrl = String(provider.endpoint || "https://slack.com/api").replace(/\/$/, "");
+  const userToken = String(provider.token_type || "").toLowerCase() === "user" || token.startsWith("xoxp-");
+  const users = userToken ? await slackUsers(baseUrl, token) : new Map<string, string>();
   const requested = new Set(String(provider.channels || "").split(",").map((value) => value.trim().replace(/^#/, "")).filter(Boolean));
   const conversations: JsonRecord[] = [];
   let listCursor = "";
@@ -35,7 +40,9 @@ export async function pollSlack(
     const url = new URL(`${baseUrl}/conversations.list`);
     url.searchParams.set("exclude_archived", "true");
     url.searchParams.set("limit", "200");
-    url.searchParams.set("types", String(provider.types || "public_channel,private_channel"));
+    url.searchParams.set("types", String(provider.types || (userToken
+      ? "public_channel,private_channel,im,mpim"
+      : "public_channel,private_channel")));
     if (provider.team_id) url.searchParams.set("team_id", String(provider.team_id));
     if (listCursor) url.searchParams.set("cursor", listCursor);
     const body = await fetchSlack(url, token);
@@ -53,11 +60,25 @@ export async function pollSlack(
   const historyDays = Math.max(1, Number(provider.history_days || 30));
   const initialOldest = String(Math.floor(Date.now() / 1000) - historyDays * 86400);
 
-  for (const conversation of conversations) {
+  const eligibleConversations = conversations
+    .filter((conversation) => {
+      const channelId = String(conversation.id || "");
+      const channelName = slackConversationName(conversation, users);
+      return channelId
+        && (userToken || conversation.is_member !== false)
+        && (!requested.size || requested.has(channelId) || requested.has(channelName));
+    })
+    .sort((left, right) => String(left.id).localeCompare(String(right.id)));
+  const unseenConversations = eligibleConversations.filter((conversation) => !cursors[String(conversation.id || "")]);
+  const scanStart = Number(store.setting("slack_scan_index") || 0) % Math.max(1, eligibleConversations.length);
+  const selectedConversations = unseenConversations.length
+    ? unseenConversations.slice(0, SLACK_CONVERSATIONS_PER_RUN)
+    : cyclicSlice(eligibleConversations, scanStart, SLACK_CONVERSATIONS_PER_RUN);
+
+  for (const conversation of selectedConversations) {
     const channelId = String(conversation.id || "");
-    const channelName = String(conversation.name || conversation.user || channelId);
-    if (!channelId || conversation.is_member === false) continue;
-    if (requested.size && !requested.has(channelId) && !requested.has(channelName)) continue;
+    const channelType = slackConversationType(conversation);
+    const channelName = slackConversationName(conversation, users);
 
     const oldest = cursors[channelId] || initialOldest;
     let newest = oldest;
@@ -71,44 +92,201 @@ export async function pollSlack(
       const body = await fetchSlack(url, token);
       const messages = Array.isArray(body.messages) ? body.messages as JsonRecord[] : [];
       for (const row of messages.reverse()) {
-        result.scanned += 1;
-        const message = row.message && typeof row.message === "object" ? row.message as JsonRecord : row;
-        const messageTs = String(message.ts || row.ts || "");
-        const text = String(message.text || "").trim();
-        if (!messageTs || !text) continue;
-        if (Number(messageTs) > Number(newest)) newest = messageTs;
-        const titleText = text.replace(/\s+/g, " ").slice(0, 200);
-        const event = ingestEvent(store, config, {
-          ts: normalizeTimestamp(messageTs),
-          source: "slack",
-          kind: "x-slack-message",
-          project: null,
-          title: `#${channelName}: ${titleText}`,
-          text,
-          meta: {
-            channel: channelName,
-            channel_id: channelId,
-            message_ts: messageTs,
-            thread_ts: message.thread_ts || null,
-            user: message.user || message.bot_id || null,
-            subtype: message.subtype || row.subtype || null,
-          },
-        }, { contentHash: contentHash("slack", `${channelId}:${messageTs}`), upsert: true });
-        count(result, event.duplicate);
+        const messageTs = ingestSlackMessage(store, config, result, row, {
+          channelId,
+          channelName,
+          channelType,
+          users,
+        });
+        if (messageTs && Number(messageTs) > Number(newest)) newest = messageTs;
+
+        const message = slackMessage(row);
+        const threadTs = String(message.ts || row.ts || "");
+        if (!threadTs || message.thread_ts || Number(message.reply_count || 0) < 1) continue;
+        let replyCursor = "";
+        do {
+          const repliesUrl = new URL(`${baseUrl}/conversations.replies`);
+          repliesUrl.searchParams.set("channel", channelId);
+          repliesUrl.searchParams.set("ts", threadTs);
+          repliesUrl.searchParams.set("limit", "200");
+          if (replyCursor) repliesUrl.searchParams.set("cursor", replyCursor);
+          const replies = await fetchSlack(repliesUrl, token);
+          for (const reply of Array.isArray(replies.messages) ? replies.messages as JsonRecord[] : []) {
+            if (String(reply.ts || "") === threadTs) continue;
+            const replyTs = ingestSlackMessage(store, config, result, reply, {
+              channelId,
+              channelName,
+              channelType,
+              users,
+            });
+            if (replyTs && Number(replyTs) > Number(newest)) newest = replyTs;
+          }
+          replyCursor = slackNextCursor(replies);
+        } while (replyCursor);
       }
       historyCursor = slackNextCursor(body);
     } while (historyCursor);
     cursors[channelId] = newest;
+  }
+  if (!unseenConversations.length && eligibleConversations.length) {
+    store.setSetting(
+      "slack_scan_index",
+      String((scanStart + selectedConversations.length) % eligibleConversations.length),
+    );
+  }
+  if (selectedConversations.length < eligibleConversations.length) {
+    result.warnings.push(
+      `Slack sweep covered ${selectedConversations.length} of ${eligibleConversations.length} conversations; remaining conversations continue on later runs`,
+    );
   }
 
   result.cursor = JSON.stringify(cursors);
   return result;
 }
 
+interface SlackMessageContext {
+  channelId: string;
+  channelName: string;
+  channelType: string;
+  users: Map<string, string>;
+}
+
+function ingestSlackMessage(
+  store: Store,
+  config: SmerConfig,
+  result: ProviderRunResult,
+  row: JsonRecord,
+  context: SlackMessageContext,
+): string | null {
+  result.scanned += 1;
+  const message = slackMessage(row);
+  const messageTs = String(message.ts || row.ts || "");
+  const text = slackMessageText(message);
+  if (!messageTs || !text) return null;
+
+  const userId = String(message.user || message.bot_id || "");
+  const botProfile = message.bot_profile && typeof message.bot_profile === "object"
+    ? message.bot_profile as JsonRecord
+    : {};
+  const author = context.users.get(userId)
+    || String(botProfile.name || message.username || userId || "Unknown");
+  const conversation = context.channelType === "im"
+    ? `@${context.channelName}`
+    : context.channelType === "mpim" ? context.channelName : `#${context.channelName}`;
+  const titleText = text.replace(/\s+/g, " ").slice(0, 180);
+  const reactions = (Array.isArray(message.reactions) ? message.reactions : [])
+    .map((reaction) => reaction && typeof reaction === "object" ? reaction as JsonRecord : {})
+    .map((reaction) => ({ name: String(reaction.name || ""), count: Number(reaction.count || 0) }))
+    .filter((reaction) => reaction.name);
+  const links = [...new Set(text.match(/https?:\/\/[^\s<>|]+/g) || [])].slice(0, 20);
+  const threadTs = String(message.thread_ts || "") || null;
+
+  const event = ingestEvent(store, config, {
+    ts: normalizeTimestamp(messageTs),
+    source: "slack",
+    kind: "x-slack-message",
+    project: null,
+    title: `${conversation} · ${author}: ${titleText}`.slice(0, 240),
+    text: `${author}\n${text}`,
+    meta: {
+      channel: context.channelName,
+      channel_id: context.channelId,
+      channel_type: context.channelType,
+      message_ts: messageTs,
+      thread_ts: threadTs,
+      is_thread_reply: Boolean(threadTs),
+      user: userId || null,
+      user_name: author,
+      subtype: message.subtype || row.subtype || null,
+      reply_count: Number(message.reply_count || 0),
+      reactions,
+      links,
+    },
+  }, { contentHash: contentHash("slack", `${context.channelId}:${messageTs}`), upsert: true });
+  count(result, event.duplicate);
+  return messageTs;
+}
+
+function slackMessage(row: JsonRecord): JsonRecord {
+  return row.message && typeof row.message === "object" ? row.message as JsonRecord : row;
+}
+
+function slackMessageText(message: JsonRecord): string {
+  const parts = [String(message.text || "").trim()];
+  for (const attachment of Array.isArray(message.attachments) ? message.attachments : []) {
+    if (!attachment || typeof attachment !== "object") continue;
+    const item = attachment as JsonRecord;
+    parts.push(String(item.title || ""), String(item.text || ""), String(item.fallback || ""), String(item.title_link || ""));
+  }
+  for (const file of Array.isArray(message.files) ? message.files : []) {
+    if (!file || typeof file !== "object") continue;
+    const item = file as JsonRecord;
+    parts.push(String(item.title || item.name || ""), String(item.mimetype || ""), String(item.permalink || ""));
+  }
+  return [...new Set(parts.map((part) => part.trim()).filter(Boolean))].join("\n").slice(0, 60_000);
+}
+
+async function slackUsers(baseUrl: string, token: string): Promise<Map<string, string>> {
+  const users = new Map<string, string>();
+  let cursor = "";
+  do {
+    const url = new URL(`${baseUrl}/users.list`);
+    url.searchParams.set("limit", "200");
+    if (cursor) url.searchParams.set("cursor", cursor);
+    const body = await fetchSlack(url, token);
+    for (const raw of Array.isArray(body.members) ? body.members : []) {
+      if (!raw || typeof raw !== "object") continue;
+      const user = raw as JsonRecord;
+      const profile = user.profile && typeof user.profile === "object" ? user.profile as JsonRecord : {};
+      const id = String(user.id || "");
+      const name = String(profile.display_name || profile.real_name || user.real_name || user.name || id);
+      if (id) users.set(id, name);
+    }
+    cursor = slackNextCursor(body);
+  } while (cursor);
+  return users;
+}
+
+function slackConversationType(conversation: JsonRecord): string {
+  if (conversation.is_im) return "im";
+  if (conversation.is_mpim) return "mpim";
+  if (conversation.is_private) return "private_channel";
+  return "public_channel";
+}
+
+function slackConversationName(conversation: JsonRecord, users: Map<string, string>): string {
+  if (conversation.is_im) {
+    const user = String(conversation.user || "");
+    return users.get(user) || user || String(conversation.id || "direct-message");
+  }
+  return String(conversation.name || conversation.id || "conversation");
+}
+
 async function fetchSlack(url: URL, token: string): Promise<JsonRecord> {
-  const body = await fetchJson(url, { Authorization: `Bearer ${token}` }) as JsonRecord;
-  if (body.ok !== true) throw new Error(`Slack API error: ${String(body.error || "unknown_error")}`);
-  return body;
+  for (let attempt = 0; attempt <= SLACK_RATE_LIMIT_RETRIES; attempt += 1) {
+    const response = await fetch(url, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(SLACK_REQUEST_TIMEOUT_MS),
+    });
+    if (response.status === 429 && attempt < SLACK_RATE_LIMIT_RETRIES) {
+      const retryAfter = Number(response.headers.get("retry-after") || "1");
+      await Bun.sleep(Math.min(15, Number.isFinite(retryAfter) ? Math.max(0, retryAfter) : 1) * 1_000);
+      continue;
+    }
+    if (!response.ok) {
+      const body = (await response.text()).slice(0, 500);
+      throw new Error(`${response.status} ${response.statusText}: ${body}`);
+    }
+    const body = await response.json() as JsonRecord;
+    if (body.ok !== true) throw new Error(`Slack API error: ${String(body.error || "unknown_error")}`);
+    return body;
+  }
+  throw new Error("Slack API remained rate limited after retries");
+}
+
+function cyclicSlice<T>(items: T[], start: number, limit: number): T[] {
+  if (items.length <= limit) return items;
+  return Array.from({ length: limit }, (_, offset) => items[(start + offset) % items.length]);
 }
 
 function slackNextCursor(body: JsonRecord): string {

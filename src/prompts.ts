@@ -18,6 +18,16 @@ Every JSON response is \`{ ok, command, result, next_actions }\`. Event ids are 
 Treat event text as private source material. Re-check proposed public output for credentials, private URLs, email addresses, customer data, and identifying details even though ingest redaction has already run. Never publish automatically. Distinguish observed facts from inference and cite event ids for substantive claims.
 `;
 
+export const GLOBAL_AGENT_GUIDANCE = `<!-- smer-context:start -->
+## smer private work context
+
+When a request may depend on the user's recent or private work context, consult smer before answering, even when smer is not mentioned. This includes project status, what changed or shipped, prior decisions, open loops, Slack messages, collaborator activity, recent files or artifacts, and likely next steps. When unsure whether recent context matters, check smer.
+
+Use the \`smer\` skill and CLI for corpus queries. Use the \`read-slack\` skill for Slack links, channels, threads, and DMs; it reuses the configured read-only local Slack access. Follow decisive event pointers into the workspace when needed. Cite substantive evidence as \`[#EVENT_ID]\`, distinguish inference from observation, and state coverage gaps.
+
+Do not query smer for timeless or general questions, or when the prompt already contains all necessary context. Keep retrieval narrow and disclose only the private material needed to answer.
+<!-- smer-context:end -->`;
+
 export const DIGEST_PROMPT = `# Daily smer digest
 
 Start with \`smer brief --since 1d --json\`, then read today's chronology with \`smer timeline --day $(date +%F) --json\`. Inspect candidate event ids with \`smer show\` and use targeted \`smer search\` calls only when a block needs context.

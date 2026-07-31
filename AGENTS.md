@@ -11,6 +11,12 @@ After EVERY task, before responding to the user:
 - [ ] Run `lat check` — all wiki links and code refs must pass
 - [ ] Do not skip these steps. Do not consider your task done until both are complete.
 
+# Publishing working changes
+
+- Once the complete task passes its relevant tests, build/check, and `lat check`, commit the task's intended changes and push them directly to `origin/main`.
+- The user has explicitly authorized direct-to-main publishing for this repository. Do not create a branch or pull request unless they ask for one.
+- Never include unrelated working-tree changes, and never publish a failing or partially verified task.
+
 ---
 
 # What is lat.md?

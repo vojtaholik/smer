@@ -14,11 +14,29 @@ Every event follows validation, redaction, project resolution, narrow source-awa
 
 Redaction runs before database insertion. Workspace discovery retains `.env` key names while discarding bytes after `=`, allowing adjacent values to be redacted without retaining credentials.
 
-Project attribution checks an explicit project, cwd prefix, repository remote, domain, and finally bounded configured keywords. Retry and failure events survive dedupe outside deliberately tiny windows.
+Retry and failure events survive dedupe outside deliberately tiny windows.
+
+### Canonical Project Attribution
+
+Project identity favors deterministic workspace evidence and leaves equally plausible matches unattributed rather than assigning an arbitrary package label.
+
+[[src/events.ts#resolveProject]] gives exact configured names precedence over aliases, then checks the longest cwd prefix, normalized repository remote, configured domain, and longest bounded keyword. Alias or keyword matches must agree on one canonical name.
+
+[[src/providers/workspace.ts#scanWorkspaces]] names every repo-backed package after the repository slug. A rescan first applies collision-safe label aliases, then repairs individual events from cwd, repo, or domain evidence. Obsolete configured aliases with no decisive evidence become unattributed, while unknown external labels remain intact.
+
+Explicit `projects map` updates target the requested path instead of borrowing another same-named project's metadata. Repo-less path mappings persist across discovery, while null projects without cwd, repo, or domain evidence remain safely unattributed.
+
+Workspace scan results report the number of changed historical events so a migration is observable and a subsequent zero-change scan can prove idempotence. A stable project-catalog signature gates that pass; first discovery repairs unattributed evidence, while unchanged scans never reread the corpus.
 
 ## Capture Runtime
 
-The daemon in [[src/daemon.ts#runDaemon]] watches the spool, runs scan-heavy local providers every two minutes, and collects transient scan memory before recording resource samples. Explicit pause windows still stop capture.
+The daemon in [[src/daemon.ts#runDaemon]] watches the spool, runs providers on bounded schedules, and records resource samples. Explicit pause windows still stop capture.
+
+Startup resets prior-process CPU and error state and publishes a fresh heartbeat before the initial provider scan.
+
+After provider work and strong GC, a process at the 100 MB RSS ceiling records its reason and exits cleanly. launchd immediately starts a fresh generation, bounding allocator and framework page-in growth without dropping durable state.
+
+Historical project repairs stream event metadata in bounded pages, apply updates in small transactions, and release each page before continuing. Routine workspace scans skip this work until the project catalog changes.
 
 External emitters use [[src/spool.ts#spoolEvent]] so validated events reach disk safely. [[src/spool.ts#drainSpool]] recovers interrupted files, batches inserts, and quarantines rejected lines for review.
 
@@ -28,6 +46,10 @@ Built-in and custom collectors share health and cursor state through [[src/provi
 
 Local collectors cover shell history, git reflogs and emit-on-change working-state metadata, bounded agent transcripts, Figma edit markers, saved asset metadata, and copy-then-read Chromium history. Cloud collectors use Keychain credentials.
 
+Agent transcript capture reads bounded head and tail slices, produces UTF-8 byte-bounded summaries and metadata, and skips unchanged artifacts by signature. One malformed or oversized artifact becomes a bounded warning rather than making its provider unhealthy; systemic store and runtime failures still propagate.
+
+Claude, Codex, and Cursor own their raw source logs. smer never deletes, rewrites, or silently archives them; durable corpus summaries retain source pointers, and `smer doctor` reports external log growth so retention remains an explicit user decision.
+
 Git capture uses a durable two-repository-per-two-minutes round-robin sweep with per-project reflog cursors; explicit backfills still visit every repository. Working-state events record only branch, dirty-file count, ahead/behind counts, and stash depth. They never retain filenames, diffs, or file contents, and unchanged state does not emit another event.
 
 ChatGPT uses a private import inbox because its desktop cache is encrypted and smer does not call a private conversation API. The daemon polls `~/.smer/imports/chatgpt` for changed official export ZIPs or `conversations.json`; Codex remains bounded local JSONL capture.
@@ -36,7 +58,11 @@ Figma polling reads recent-tab metadata from the desktop app's private `settings
 
 Asset polling uses filesystem metadata search under configured development roots. It records image paths, modification times, dimensions, sizes, and project attribution without storing image bytes, OCR, thumbnails, or visual embeddings.
 
-Cursor creates one bounded event per completed Agent session and one lightweight event per saved project file found in its local-history indexes. Save events retain path and timestamp metadata but never read snapshot contents or diff bodies. Slack uses channel allowlists and independent timestamp cursors.
+Cursor creates one bounded event per completed Agent session and one lightweight event per saved project file found in its local-history indexes. Save events retain path and timestamp metadata but never read snapshot contents or diff bodies.
+
+Slack capture prefers a read-only user OAuth token, covering all public conversations and the private channels, DMs, and group DMs available to that user without bot invitations. Events retain readable authors, conversation type, threads, reactions, links, and bounded attachment metadata with independent conversation cursors.
+
+Slack sweeps prioritize unseen conversations, then rotate through at most 50 conversations per run with a durable index. Requests have a 15-second deadline and one bounded rate-limit retry, so workspace-wide context converges without wedging the daemon. Optional allowlists narrow capture; bot tokens remain membership-limited.
 
 Custom providers use declarative API polling or JSONL tails where possible. Executables are the escape hatch and disable after five consecutive failures.
 
@@ -50,6 +76,8 @@ Running the binary without a command opens [[src/tui.ts#runTui]], a full-screen 
 
 `smer watch` opens a live terminal feed with daemon and provider health. The conditional pulse reports non-ambient events or health failures and persists its last window to avoid duplicate notifications.
 
+Health notifications are incident-aware: the first failure notifies, unchanged failures remain quiet for six hours even as displayed heartbeat age changes, reminders are bounded, and recovery produces one closing notification.
+
 ## Agent Layer
 
 Setup installs local digest, content-mining, workflow-retro, and provider-authoring prompts while keeping analysis inside the user's chosen agent subscription.
@@ -59,6 +87,14 @@ Analysis prompts begin with the deterministic brief and verify candidates agains
 Source-checkout installs link maintained command prompts into `~/.smer/commands` so updates become active immediately. Standalone binaries retain embedded copy fallback, and a valid existing link set is never replaced by fallback copies.
 
 The bundled `smer` skill gives Codex and Claude Code one shared query workflow for evidence-backed synthesis, explicit inference, and event-id citations. A single repository-backed skill can be linked into both agents' global skill directories.
+
+[[src/setup.ts#installGlobalAgentGuidance]] adds one marker-managed context block to the user's global Codex and Claude Code instruction files. It preserves unrelated instructions and tells agents to retrieve smer only when recent or private work context may matter.
+
+Ordinary browser-only ChatGPT and Claude sessions remain outside this local agent layer. They need a separately authenticated remote MCP or app bridge before they can safely receive equivalent guidance.
+
+The bundled `read-slack` skill triggers on ordinary Slack-reading requests across Codex/ChatGPT agent surfaces and Claude Code. It searches smer's corpus across conversations, while [[skills/read-slack/scripts/read-slack.ts#main]] uses the same Keychain credential for exact links and fresh named-channel context.
+
+Project reconstruction follows explicit continuation pointers from captured events into the resolved local workspace. Referenced files, directories, branches, and project-native ledgers are inspected read-only before synthesis, with shorthand paths treated as clues rather than silently ignored.
 
 The bundled `add-smer-provider` skill documents adapter selection, Keychain credential handling, envelope mapping, verification, and health diagnosis.
 

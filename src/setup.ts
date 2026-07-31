@@ -1,10 +1,10 @@
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, symlinkSync, unlinkSync, writeFileSync, chmodSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { ensureLayout, loadConfig, saveConfig, writePrivateFile } from "./config.ts";
 import type { SmerConfig } from "./types.ts";
 import type { Store } from "./store.ts";
-import { AGENT_COMMANDS, CLAUDE_MD } from "./prompts.ts";
+import { AGENT_COMMANDS, CLAUDE_MD, GLOBAL_AGENT_GUIDANCE } from "./prompts.ts";
 import { scanWorkspaces } from "./providers/workspace.ts";
 import { importZshHistory, scanBrowsers, scanClaude, scanCodex, scanCursor, scanGit } from "./providers/local.ts";
 import { scanFigma } from "./providers/figma.ts";
@@ -18,6 +18,7 @@ export interface SetupOptions {
   installShell?: boolean;
   launchd?: boolean;
   backfill?: boolean;
+  agentHome?: string;
 }
 
 export async function setup(
@@ -27,6 +28,7 @@ export async function setup(
   home: string;
   config: string;
   launchAgent: string | null;
+  agentGuidance: GlobalAgentGuidanceInstall[];
   shellHook: { installed: boolean; line: string };
   workspace: Awaited<ReturnType<typeof scanWorkspaces>>;
   backfill: Array<{ provider: string; inserted: number; warnings: string[] }>;
@@ -36,6 +38,7 @@ export async function setup(
   if (options.devRoots?.length) config.devRoots = options.devRoots.map((path) => resolve(path));
   saveConfig(store.home, config);
   installAgentFiles(store.home);
+  const agentGuidance = installGlobalAgentGuidance(options.agentHome);
 
   const workspace = await scanWorkspaces(store, config);
   store.setProviderState({
@@ -88,10 +91,49 @@ export async function setup(
     home: store.home,
     config: join(store.home, "config.toml"),
     launchAgent,
+    agentGuidance,
     shellHook,
     workspace,
     backfill,
   };
+}
+
+export interface GlobalAgentGuidanceInstall {
+  agent: "codex" | "claude-code";
+  path: string;
+  action: "created" | "added" | "updated" | "unchanged";
+}
+
+// @lat: [[architecture#System Architecture#Agent Layer]]
+export function installGlobalAgentGuidance(userHome = homedir()): GlobalAgentGuidanceInstall[] {
+  return [
+    { agent: "codex" as const, path: join(userHome, ".codex", "AGENTS.md") },
+    { agent: "claude-code" as const, path: join(userHome, ".claude", "CLAUDE.md") },
+  ].map(({ agent, path }) => ({ agent, path, action: upsertManagedGuidance(path) }));
+}
+
+function upsertManagedGuidance(path: string): GlobalAgentGuidanceInstall["action"] {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const existed = existsSync(path);
+  const current = existed ? readFileSync(path, "utf8") : "";
+  const startMarker = "<!-- smer-context:start -->";
+  const endMarker = "<!-- smer-context:end -->";
+  const start = current.indexOf(startMarker);
+  const end = current.indexOf(endMarker, Math.max(0, start));
+  let next: string;
+  let action: GlobalAgentGuidanceInstall["action"];
+
+  if (start >= 0 && end >= start) {
+    next = `${current.slice(0, start)}${GLOBAL_AGENT_GUIDANCE}${current.slice(end + endMarker.length)}`;
+    action = next === current ? "unchanged" : "updated";
+  } else {
+    const prefix = current.trimEnd();
+    next = `${prefix ? `${prefix}\n\n` : ""}${GLOBAL_AGENT_GUIDANCE}\n`;
+    action = existed ? "added" : "created";
+  }
+
+  if (action !== "unchanged") writeFileSync(path, next, { mode: 0o600 });
+  return action;
 }
 
 export interface AgentFileInstallResult {

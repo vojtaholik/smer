@@ -57,7 +57,7 @@ brew install --formula https://raw.githubusercontent.com/vojtaholik/smer/main/Fo
 
 Until then, use the source build above. A future tap will reduce the Homebrew flow to `brew install smer`.
 
-`smer setup` creates the private store, installs the LaunchAgent, discovers projects, and backfills the last 30 days. It prints the optional shell-hook line; pass `--install-shell` to let setup add it to `.zshrc`. Use `--no-launchd` or `--no-backfill` for a narrower setup.
+`smer setup` creates the private store, installs the LaunchAgent, discovers projects, and backfills the last 30 days. It also adds a marker-managed smer context block to `~/.codex/AGENTS.md` and `~/.claude/CLAUDE.md` without replacing other instructions. It prints the optional shell-hook line; pass `--install-shell` to let setup add it to `.zshrc`. Use `--no-launchd` or `--no-backfill` for a narrower setup.
 
 For development, run `bun src/cli.ts ...` or `bun link` from this directory.
 
@@ -150,7 +150,7 @@ External emitters should call `smer emit --spool`; this validates and redacts be
 
 ## Project attribution
 
-Workspace discovery seeds path, repo, domain, and keyword signals. The resolver checks an explicit provider project, longest cwd prefix, repo remote, domain, then title/text keywords. Add an explicit mapping only after reviewing it:
+Workspace discovery seeds path, repo, domain, and keyword signals. Repo-backed packages share one canonical repository project; rescans safely repair historical package labels using exact cwd or repo evidence. The resolver otherwise checks an explicit provider project, longest cwd prefix, repo remote, domain, then the strongest unambiguous title/text keyword. Add an explicit mapping only after reviewing it:
 
 ```sh
 smer projects map roomka \
@@ -158,6 +158,8 @@ smer projects map roomka \
   --domain roomka.com \
   --keyword roomka
 ```
+
+Explicit mappings for repo-less paths persist across later workspace scans.
 
 ## Cloud providers
 
@@ -168,7 +170,7 @@ smer providers add vercel
 smer providers add github --username YOUR_LOGIN
 smer providers add inngest --endpoint https://YOUR_READ_API/runs
 smer providers add fal --endpoint https://YOUR_READ_API/usage
-smer providers add slack --channels engineering,releases
+smer providers add slack --user-token
 smer providers run vercel
 ```
 
@@ -180,7 +182,11 @@ Figma is enabled by default on macOS and polls `~/Library/Application Support/Fi
 
 Assets are enabled by default and poll configured development roots every two minutes. New or modified PNG, JPEG, WebP, GIF, AVIF, HEIC, and SVG files emit `x-asset-save` events containing filesystem metadata and project attribution. Image bytes, OCR, thumbnails, and visual embeddings are never stored. On macOS the collector uses Spotlight metadata search to avoid recursively walking every project each cycle.
 
-Slack is opt-in. Create a single-workspace Slack app with a read-only bot token and grant `channels:read`, `groups:read`, `channels:history`, and `groups:history`; invite it only to channels smer should capture. Use `--channels` for an additional comma-separated allowlist. The initial run imports 30 days, then stores an independent timestamp cursor per channel. Add `--history-days N`, `--types public_channel,private_channel`, or `--team-id ID` when configuring the provider if needed.
+Slack is opt-in. The recommended setup is a workspace-internal app with a user OAuth token and these user scopes: `channels:read`, `channels:history`, `groups:read`, `groups:history`, `im:read`, `im:history`, `mpim:read`, `mpim:history`, and `users:read`. No bot scopes or channel invitations are required, and smer never requests `chat:write`.
+
+Create the app at Slack's app management page, install it to the workspace, then run `smer providers add slack --user-token` and paste its `xoxp-` User OAuth Token into the hidden prompt. The token is stored in macOS Keychain. User-token capture covers every public channel plus private channels, DMs, and group DMs available to the authorizing user; workspace app policy still applies.
+
+By default, the initial run imports 30 days and later runs keep independent timestamp cursors per conversation. Messages retain readable author and conversation names, thread relationships, reactions, links, and file or attachment metadata. Message and file contents beyond Slack's returned metadata are not fetched. Use `--channels` for an optional comma-separated allowlist, `--history-days N` to change the initial window, or `--team-id ID` for an org-wide installation. Bot tokens remain supported for existing setups but only see conversations the bot has joined.
 
 ## Custom providers
 
@@ -221,15 +227,22 @@ smer commands install --source "$PWD/commands"
 
 Setup discovers the checkout automatically when possible and preserves valid existing links. Standalone release binaries fall back to embedded private copies when no source directory is available.
 
-The bundled [`smer` skill](skills/smer/SKILL.md) gives Codex and Claude Code a shared workflow for evidence-backed digests, project reconstruction, open-loop audits, content mining, and retrospectives. Install it globally for both agents from a stable checkout:
+The bundled [`smer` skill](skills/smer/SKILL.md) handles work-memory analysis. [`read-slack`](skills/read-slack/SKILL.md) automatically handles ordinary requests to read Slack messages, threads, channels, and DMs through the existing read-only Keychain credential. Global Codex and Claude Code guidance tells new sessions to consult these skills whenever a request may depend on recent or private work context, while leaving timeless and fully specified questions alone.
+
+Install the same source-backed skills for Codex/ChatGPT agent surfaces and Claude Code:
 
 ```sh
-mkdir -p ~/.codex/skills ~/.claude/skills
-ln -s "$PWD/skills/smer" ~/.codex/skills/smer
-ln -s "$PWD/skills/smer" ~/.claude/skills/smer
+mkdir -p ~/.agents/skills ~/.codex/skills ~/.claude/skills
+for skill in smer read-slack; do
+  ln -s "$PWD/skills/$skill" "$HOME/.agents/skills/$skill"
+  ln -s "$PWD/skills/$skill" "$HOME/.codex/skills/$skill"
+  ln -s "$PWD/skills/$skill" "$HOME/.claude/skills/$skill"
+done
 ```
 
-Invoke it explicitly as `$smer` in Codex or ask either agent to use the smer skill. New agent sessions discover newly installed skills.
+Invoke either skill explicitly as `$smer` or `$read-slack`; their descriptions and global guidance also support implicit use. New agent sessions discover newly installed skills and instruction changes.
+
+This local setup does not give ordinary ChatGPT or Claude browser chats access to the private Mac CLI. That requires a separately authenticated MCP or app bridge; adding the instruction without a working retrieval tool would only create a broken promise.
 
 Run a daily digest with your own agent, for example:
 

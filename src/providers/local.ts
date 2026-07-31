@@ -15,7 +15,8 @@ import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import type { SmerConfig, EventEnvelope, ProjectRecord } from "../types.ts";
 import type { Store } from "../store.ts";
-import { contentHash, ingestEvent } from "../events.ts";
+import { EventValidationError, contentHash, ingestEvent } from "../events.ts";
+import { MAX_EVENT_TEXT_BYTES, boundedStrings, joinUtf8, truncateUtf8 } from "../bounds.ts";
 
 export interface ProviderRunResult {
   provider: string;
@@ -27,6 +28,7 @@ export interface ProviderRunResult {
 }
 
 type AgentProvider = "claude-code" | "codex" | "cursor";
+const AGENT_READ_CAP_BYTES = 4 * 1024 * 1024;
 
 export function importZshHistory(
   store: Store,
@@ -358,11 +360,17 @@ export function scanAgentLogs(
   const now = Date.now();
   for (const root of roots) {
     for (const path of recursiveFiles(root, 8)) {
-      if (!matches(path)) continue;
+      try {
+        if (!matches(path)) continue;
+      } catch (error) {
+        addAgentWarning(result, path, error);
+        continue;
+      }
       let stats;
       try {
         stats = statSync(path);
-      } catch {
+      } catch (error) {
+        addAgentWarning(result, path, error);
         continue;
       }
       if (stats.mtimeMs / 1000 < since) continue;
@@ -371,8 +379,14 @@ export function scanAgentLogs(
       const signatureKey = `log_signature:${provider}:${createHash("sha1").update(path).digest("hex")}`;
       const signature = `${provider === "cursor" ? "cursor-context-v2:" : ""}${stats.size}:${Math.floor(stats.mtimeMs)}`;
       if (store.setting(signatureKey) === signature) continue;
-      const lines = readCappedLines(path, 16 * 1024 * 1024);
-      const parsed = summarizeAgentLog(lines, provider, path, Math.floor(stats.mtimeMs / 1000));
+      let parsed: EventEnvelope | null;
+      try {
+        const lines = readCappedLines(path, AGENT_READ_CAP_BYTES);
+        parsed = summarizeAgentLog(lines, provider, path, Math.floor(stats.mtimeMs / 1000));
+      } catch (error) {
+        addAgentWarning(result, path, error);
+        continue;
+      }
       if (!parsed) continue;
       if (provider === "cursor" && !parsed.meta.cwd) {
         parsed.meta.cwd = inferCursorProjectPath(path, store);
@@ -381,13 +395,23 @@ export function scanAgentLogs(
         parsed.meta.transcript_created_at = Math.floor(stats.birthtimeMs / 1000);
         parsed.meta.transcript_modified_at = Math.floor(stats.mtimeMs / 1000);
       }
-      const event = ingestEvent(store, config, parsed, {
-        contentHash: contentHash(provider, parsed.meta.session_id as string),
-        upsert: true,
-      });
+      let event;
+      try {
+        event = ingestEvent(store, config, parsed, {
+          contentHash: contentHash(provider, String(parsed.meta.session_id || path)),
+          upsert: true,
+        });
+      } catch (error) {
+        if (!(error instanceof EventValidationError)) throw error;
+        addAgentWarning(result, path, error);
+        store.setSetting(signatureKey, signature);
+        continue;
+      }
       countResult(result, event.duplicate);
       store.setSetting(signatureKey, signature);
-      if (stats.size > 16 * 1024 * 1024) result.warnings.push(`${path}: read with a 16MB cap (${stats.size} bytes)`);
+      if (stats.size > AGENT_READ_CAP_BYTES) {
+        addAgentWarning(result, path, `read bounded head/tail slices (${stats.size} source bytes)`);
+      }
     }
   }
   return result;
@@ -403,11 +427,12 @@ function summarizeAgentLog(
     const cursorEvent = summarizeCursorJsonl(lines, path, fallbackTs);
     if (cursorEvent) return cursorEvent;
   }
-  const userText: string[] = [];
+  let firstUserText: string | null = null;
   const assistantText: string[] = [];
   const commands: string[] = [];
   const plainText: string[] = [];
   const files = new Set<string>();
+  let sourceTruncated = false;
   let cwd: string | null = null;
   let ts = fallbackTs;
   let sessionId = basename(path, extname(path)).replace(/^rollout-/, "");
@@ -417,7 +442,14 @@ function summarizeAgentLog(
     try {
       row = JSON.parse(line);
     } catch {
-      if (line.trim()) plainText.push(line);
+      const text = line.trim();
+      if (text && plainText.length < 8) {
+        const bounded = truncateUtf8(text, 8 * 1024);
+        plainText.push(bounded);
+        sourceTruncated ||= Buffer.byteLength(bounded) < Buffer.byteLength(text);
+      } else if (text) {
+        sourceTruncated = true;
+      }
       continue;
     }
     const timestamp = row.timestamp || row.ts || row.created_at;
@@ -440,34 +472,59 @@ function summarizeAgentLog(
       payload.content ?? row.content ?? payload.text ?? row.text ?? (typeof row.message === "string" ? row.message : undefined),
     );
     if (text) {
-      if (role === "user") userText.push(text);
-      else if (role === "assistant") assistantText.push(text);
+      if (role === "user" && !firstUserText) {
+        firstUserText = truncateUtf8(text.trim(), MAX_EVENT_TEXT_BYTES);
+        sourceTruncated ||= Buffer.byteLength(firstUserText) < Buffer.byteLength(text.trim());
+      } else if (role === "user") {
+        sourceTruncated = true;
+      } else if (role === "assistant") {
+        const bounded = truncateUtf8(text, 8 * 1024);
+        assistantText.push(bounded);
+        if (assistantText.length > 8) {
+          assistantText.shift();
+          sourceTruncated = true;
+        }
+        sourceTruncated ||= Buffer.byteLength(bounded) < Buffer.byteLength(text);
+      }
     }
 
     const name = String(payload.name || row.name || "");
     const args = payload.arguments ?? row.arguments ?? payload.input ?? row.input;
-    if (/exec|shell|command/i.test(name) && args) commands.push(extractCommand(args));
-    for (const candidate of JSON.stringify(args || "").match(/(?:\/[^\s"']+|[\w.-]+\.(?:ts|tsx|js|jsx|css|md|json|py|rs|go))/g) || []) {
-      files.add(candidate);
+    if (/exec|shell|command/i.test(name) && args) {
+      const command = extractCommand(args);
+      const bounded = truncateUtf8(command, 4 * 1024);
+      commands.push(bounded);
+      if (commands.length > 20) {
+        commands.shift();
+        sourceTruncated = true;
+      }
+      sourceTruncated ||= Buffer.byteLength(bounded) < Buffer.byteLength(command);
+    }
+    const rawArgs = JSON.stringify(args || "");
+    const serializedArgs = truncateUtf8(rawArgs, 64 * 1024, "");
+    sourceTruncated ||= Buffer.byteLength(serializedArgs) < Buffer.byteLength(rawArgs);
+    for (const candidate of serializedArgs.match(/(?:\/[^\s"']+|[\w.-]+\.(?:ts|tsx|js|jsx|css|md|json|py|rs|go))/g) || []) {
+      if (files.size < 400) files.add(candidate);
+      else sourceTruncated = true;
     }
     if (!cwd) cwd = findString(row, ["cwd", "working_directory"]);
   }
 
-  const plainDigest = !userText.length && !assistantText.length && !commands.length
+  const plainDigest = !firstUserText && !assistantText.length && !commands.length
     ? plainText.join("\n").trim()
     : "";
   const plainTitle = plainText.find((line) => line.trim() && !/^\s*(user|assistant|system)\s*:?\s*$/i.test(line))?.trim();
-  const firstPrompt = userText.find((text) => text.trim())?.trim() || plainTitle;
+  const firstPrompt = firstUserText || plainTitle;
   if (!firstPrompt && !assistantText.length && !commands.length && !plainDigest) return null;
-  const digest = [
+  const rawParts = [
     firstPrompt ? `Prompt: ${firstPrompt}` : "",
     ...assistantText.slice(-8),
     commands.length ? `Commands:\n${commands.slice(-20).join("\n")}` : "",
     plainDigest,
   ]
-    .filter(Boolean)
-    .join("\n\n")
-    .slice(0, 64 * 1024);
+    .filter(Boolean);
+  const digest = joinUtf8(rawParts, { maxBytes: MAX_EVENT_TEXT_BYTES });
+  const boundedFiles = boundedStrings(files, { maxItems: 200, maxBytes: 32 * 1024, maxItemBytes: 2048 });
 
   return {
     ts,
@@ -475,13 +532,14 @@ function summarizeAgentLog(
     kind: "agent_session",
     project: null,
     title: (firstPrompt || `${provider} session`).replace(/\s+/g, " ").slice(0, 240),
-    text: digest,
+    text: digest.text,
     meta: {
-      session_id: sessionId,
-      cwd,
-      files: [...files].slice(0, 200),
+      session_id: truncateUtf8(sessionId, 512, ""),
+      cwd: cwd ? truncateUtf8(cwd, 4096, "") : null,
+      files: boundedFiles.values,
       jsonl_path: path,
       summarized: true,
+      truncated: sourceTruncated || digest.truncated || boundedFiles.truncated,
     },
   };
 }
@@ -574,7 +632,7 @@ function summarizeCursorJsonl(lines: string[], path: string, fallbackTs: number)
     kind: "agent_session",
     project: null,
     title: (firstPrompt || outcome || "cursor session").replace(/\s+/g, " ").slice(0, 240),
-    text: truncateUtf8(rawText, 64 * 1024),
+    text: truncateUtf8(rawText, MAX_EVENT_TEXT_BYTES),
     meta: {
       session_id: basename(path, extname(path)),
       cwd: null,
@@ -617,13 +675,6 @@ function cursorDiagnostic(value: unknown): string {
 function cursorSection(title: string, values: string[]): string {
   const content = values.filter((value) => value.trim()).join("\n");
   return content ? `${title}:\n${content}` : "";
-}
-
-function truncateUtf8(value: string, maxBytes: number): string {
-  if (Buffer.byteLength(value) <= maxBytes) return value;
-  const suffix = "\n<truncated>";
-  const bytes = Buffer.from(value).subarray(0, maxBytes - Buffer.byteLength(suffix));
-  return `${bytes.toString("utf8").replace(/\uFFFD$/, "")}${suffix}`;
 }
 
 function inferCursorProjectPath(path: string, store: Store): string | null {
@@ -822,9 +873,15 @@ function readCappedLines(path: string, cap: number): string[] {
     closeSync(fd);
   }
   const first = start.toString("utf8").split(/\r?\n/);
+  first.pop();
   const last = end.toString("utf8").split(/\r?\n/);
   last.shift();
   return [...first, ...last].filter(Boolean);
+}
+
+function addAgentWarning(result: ProviderRunResult, path: string, error: unknown): void {
+  if (result.warnings.length >= 20) return;
+  result.warnings.push(`${path}: ${error instanceof Error ? error.message : String(error)}`);
 }
 
 function emptyResult(provider: string): ProviderRunResult {

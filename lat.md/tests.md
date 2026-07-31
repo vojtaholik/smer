@@ -12,6 +12,32 @@ Provider fixtures cover incremental, bounded, and failure-isolated ingestion acr
 
 Coverage includes workspace discovery, `.env` key names, shell and git history, bounded agent logs, content-free Cursor save metadata, Figma edit markers, browser and Slack cursors, API pagination, JSONL tails, and executable failure shutdown.
 
+### Bounded Agent Artifacts
+
+Multibyte agent output is truncated by UTF-8 bytes rather than JavaScript character count, keeping every stored title, summary, and metadata object within the event envelope.
+
+### Agent Artifact Failure Isolation
+
+One unreadable or invalid agent artifact yields a bounded warning while other eligible artifacts complete ingestion and the provider remains available.
+
+### Slack User Context
+
+A read-only Slack user token captures non-member public channels, private conversations, DMs, human-readable authors, rich message metadata, and encountered thread replies while preserving pagination and per-conversation cursors.
+
+The fixture also verifies bounded `Retry-After` handling, that a second poll updates no duplicate events, and that all four conversation types are requested by default for user tokens.
+
+### Bounded Slack Sweep
+
+Workspace-wide Slack capture processes at most 50 conversations per run, persists completed conversation cursors, and prioritizes the remaining unseen conversations on the next run.
+
+### Canonical Project Attribution
+
+Repository-backed monorepo packages resolve to one canonical repository project, initial discovery repairs unattributed cwd evidence, rescans disambiguate historical aliases, and obsolete aliases without decisive evidence become unattributed.
+
+The fixture uses two repositories with the same package leaf name to verify that historical cwd evidence repairs each event independently, while null or ambiguous labels without evidence remain unattributed without stopping reconciliation.
+
+It also verifies longest-keyword precedence, equal-strength keyword ambiguity, exact canonical-name precedence, package aliases, longest cwd matching, and persistence of an explicit canonical mapping for a repo-less workspace.
+
 ### Git Working State
 
 Git state capture emits branch and aggregate working-tree metadata on change while omitting filenames and content, and an unchanged scan produces no new corpus event.
@@ -38,13 +64,33 @@ Legacy database fixtures verify that a renamed binary opens `smem.db` rather tha
 
 Source installs link every maintained command prompt to the checkout, preserve valid links during fallback runs, and keep embedded copies synchronized for standalone binaries.
 
+### Shared Slack Retrieval Skill
+
+The repository-backed skill explicitly triggers for Slack-reading requests, stays read-only, parses exact message and thread links deterministically, and exposes one helper usable by Codex/ChatGPT agent surfaces and Claude Code.
+
+### Global Agent Guidance
+
+Setup preserves existing Codex and Claude Code instructions while installing a scoped, marker-managed smer context block. Repeated installation is idempotent, and maintained guidance replaces only its own block.
+
 ## Runtime Contract
 
 A sibling-process test starts the daemon, emits through the spool, retrieves through FTS, and requires completion within the five-second latency budget.
 
 ### Daemon Resource Reclamation
 
-Each provider cycle collects transient scan allocations before sampling RSS, while spool-triggered capture remains within the five-second latency budget and the 100 MB daemon memory limit.
+Each provider cycle releases transient scan allocations before sampling RSS. Spool capture stays within five seconds and the daemon remains below 100 MB.
+
+A restart resets stale CPU and error state before its initial scan.
+
+Workspace history reconciliation is catalog-change-driven, reads events in bounded pages, and releases each page so a growing corpus does not become permanent daemon heap.
+
+### Bounded Daemon Generations
+
+Post-GC RSS below 100 MB continues the current process, while reaching the ceiling requests a clean launchd-backed daemon restart.
+
+### Source Log Retention
+
+Diagnostics measure external agent-log count, total bytes, and the largest artifact without reading content or mutating source history.
 
 ### Brief Contract
 
@@ -58,6 +104,10 @@ The pulse ignores ambient browser and successful shell activity, summarizes nota
 
 The pulse reports stale daemon heartbeats and unhealthy enabled providers even when no notable events occurred during its current window.
 
+### Health Notification State
+
+The pulse notifies once when a health incident begins, suppresses duplicate five-minute alerts even when displayed heartbeat age changes, permits a six-hour reminder, and emits one recovery notification when health returns.
+
 ## Performance Gate
 
 The benchmark loads 100,000 events and measures repeated ranked FTS queries against the 100 ms p95 budget.
@@ -65,3 +115,5 @@ The benchmark loads 100,000 events and measures repeated ranked FTS queries agai
 ## Release Gate
 
 The final gate runs in macOS CI and covers tests, the bundle check, the 100k-event benchmark, a standalone build, and `lat check`. Release preparation also verifies the archive checksum, formula syntax, and disposable-home smoke flow.
+
+After the relevant local gate passes, completed task changes are committed and pushed directly to `origin/main`; unrelated or partially verified work remains local.

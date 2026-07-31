@@ -14,7 +14,8 @@ Use the `smer` CLI to turn captured work events into evidence-backed answers. Ne
 3. Establish breadth with `smer brief --since RANGE --json`. Treat its anomalies and open loops as candidates, not conclusions, and note every coverage caveat.
 4. Establish chronology with `smer timeline --since RANGE --json` when the question needs it, then run focused searches with `smer search "FTS5 QUERY" --since RANGE --json`. Add `--project PROJECT`, `--source SOURCE`, or `--kind KIND` when useful.
 5. Inspect decisive evidence with `smer show EVENT_ID --json`. Do not base a strong conclusion only on a truncated search result.
-6. Synthesize the answer around the user's question. Cite substantive observed claims as `[#EVENT_ID]`, distinguish inference from observation, and state where evidence is incomplete.
+6. Follow explicit continuation pointers in decisive events before synthesizing. Resolve the project workspace with `smer projects list --json`, then inspect referenced local files, directories, branches, or project-native ledgers with read-only tools. Treat shorthand or stale paths as clues: check project-relative variants and nearby conventional locations (for example, `changes/.brain` may resolve to the repository's root `.brain`). Preserve dirty worktrees and report when a referenced artifact cannot be found.
+7. Synthesize the answer around the user's question. Cite substantive observed claims as `[#EVENT_ID]`, distinguish inference from observation, and state where evidence is incomplete. Name the local artifacts that materially informed the answer.
 
 Keep tool output compact. Narrow the range or query instead of dumping a large timeline into the conversation.
 
@@ -38,7 +39,7 @@ Search terms such as `decision`, `decided`, `TODO`, `follow up`, `blocked`, `lat
 
 ### Project Reconstruction
 
-Use `smer projects list --json` to resolve project names when needed. Build a chronological narrative from the first relevant problem signal through implementation and outcome. Do not claim completion without a confirming event.
+Use `smer projects list --json` to resolve project names when needed. Build a chronological narrative from the first relevant problem signal through implementation and outcome. Follow event-provided handoff paths into the workspace and consult project-native decision or memory ledgers when they are identified. Do not claim completion without a confirming event or artifact.
 
 ## Query Guidance
 
