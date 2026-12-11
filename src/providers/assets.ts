@@ -12,7 +12,7 @@ const ASSET_EXTENSIONS = new Set([".avif", ".gif", ".heic", ".jpeg", ".jpg", ".p
 const BURST_SECONDS = 3600;
 const MAX_LISTED_FILES = 50;
 
-interface SavedAsset {
+export interface SavedAsset {
   path: string;
   bytes: number;
   savedAt: number;
@@ -39,9 +39,7 @@ export function scanAssets(
   const windowStart = requested - (requested % BURST_SECONDS);
   const paths = candidatePaths || discoverRecentAssets(assetRoots(config), windowStart, config.excludedRoots, result.warnings);
 
-  const projects = store.projects();
-  const projectByDirectory = new Map<string, string | null>();
-  const bursts = new Map<string, AssetBurst>();
+  const saved: SavedAsset[] = [];
   for (const rawPath of new Set(paths)) {
     const path = resolve(rawPath);
     if (!ASSET_EXTENSIONS.has(extname(path).toLowerCase()) || isExcluded(path, config.excludedRoots)) continue;
@@ -56,13 +54,26 @@ export function scanAssets(
     if (savedAt < windowStart || savedAt > now + 300) continue;
 
     result.scanned += 1;
-    const directory = dirname(path);
+    saved.push({ path, bytes: stat.size, savedAt });
+  }
+  recordAssetBursts(store, config, saved, result);
+  result.cursor = String(now);
+  return result;
+}
+
+/** Groups saves by project and clock hour and upserts one event per group; a recorded burst never loses saves. */
+export function recordAssetBursts(store: Store, config: SmerConfig, saved: SavedAsset[], result: ProviderRunResult): void {
+  const projects = store.projects();
+  const projectByDirectory = new Map<string, string | null>();
+  const bursts = new Map<string, AssetBurst>();
+  for (const file of saved) {
+    const directory = dirname(file.path);
     if (!projectByDirectory.has(directory)) projectByDirectory.set(directory, resolveProjectEvidence({ cwd: directory }, projects));
     const project = projectByDirectory.get(directory) ?? null;
-    const hour = Math.floor(savedAt / BURST_SECONDS);
+    const hour = Math.floor(file.savedAt / BURST_SECONDS);
     const key = `${project ?? `directory:${directory}`}:${hour}`;
     const burst = bursts.get(key) ?? { project, hour, files: [] };
-    burst.files.push({ path, bytes: stat.size, savedAt });
+    burst.files.push(file);
     bursts.set(key, burst);
   }
 
@@ -73,7 +84,9 @@ export function scanAssets(
     const existing = store.db.query("SELECT meta FROM events WHERE content_hash = ?").get(hash) as { meta: string } | null;
     if (existing) {
       const meta = JSON.parse(existing.meta) as Record<string, unknown>;
-      if (meta.count === files.length && meta.bytes === bytes && meta.last_saved_at === files[0].savedAt) {
+      // Files deleted or saved again since the burst was recorded would shrink a recount; keep the fuller record.
+      const unchanged = meta.count === files.length && meta.bytes === bytes && meta.last_saved_at === files[0].savedAt;
+      if (unchanged || Number(meta.count) > files.length) {
         result.duplicates += 1;
         continue;
       }
@@ -115,9 +128,6 @@ export function scanAssets(
     if (ingested.duplicate) result.duplicates += 1;
     else result.inserted += 1;
   }
-
-  result.cursor = String(now);
-  return result;
 }
 
 function commonDirectory(directories: string[]): string {

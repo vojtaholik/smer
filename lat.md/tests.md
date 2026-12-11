@@ -78,7 +78,9 @@ Image save events retain filesystem metadata and project attribution while exclu
 
 ### Asset Burst Collapse
 
-Saves across several directories of one project within a clock hour become a single event with exact counts and a bounded file list; another hour or an unattributed directory gets its own event, and a later save updates the burst in place.
+Saves across several directories of one project within a clock hour become a single event with exact counts and a bounded file list; another hour or an unattributed directory gets its own event.
+
+A later save updates the burst in place, and a recount that finds fewer files never shrinks a recorded burst.
 
 ## Import And Setup
 

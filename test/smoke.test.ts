@@ -1104,6 +1104,8 @@ describe("providers, imports, setup, and CLI", () => {
     expect(grown).toMatchObject({ inserted: 0, duplicates: 3 });
     const rows = store.db.query("SELECT title FROM events WHERE source = 'assets' ORDER BY title").all() as Array<{ title: string }>;
     expect(rows.map((row) => row.title)).toEqual(["Saved 2 assets in scratch", "Saved 62 assets in sticker-shop", "Saved asset: hero.png"]);
+    scanAssets(store, config, hour - 7200, burst.slice(0, 10));
+    expect((store.db.query("SELECT title FROM events WHERE source = 'assets' AND project = 'sticker-shop' ORDER BY ts LIMIT 1").get() as { title: string }).title).toBe("Saved 62 assets in sticker-shop");
     store.close();
   });
 
