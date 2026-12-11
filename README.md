@@ -41,7 +41,7 @@ smer turns logs your tools already produce into one private, structured timeline
 - Full-screen terminal search, timeline, stats, an ambient prompt segment, and ADR-001 JSON output.
 - Pause/resume gap markers, launchd daemon setup, diagnostics, and agent commands for digest, mining, retro, and provider creation.
 
-No screenshots, OCR, Accessibility API, Full Disk Access, telemetry, accounts, embeddings, or cloud sync.
+No screenshots, OCR, Accessibility API, telemetry, accounts, embeddings, or cloud sync. Browser capture is the only feature that can need Full Disk Access, on macOS versions that protect the browser's data; everything else runs without it.
 
 ## Install from source
 
