@@ -1,5 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
@@ -19,6 +20,7 @@ import { scanAgentLogs, scanBrowsers, scanCursor, scanGit, scanGitWorkingState, 
 import { scanFigma } from "../src/providers/figma.ts";
 import { evaluatePulse, runPulse } from "../src/monitor.ts";
 import { scanAssets } from "../src/providers/assets.ts";
+import { archiveAgentLogs, archivePathForSource, archiveStatus } from "../src/providers/archive.ts";
 import { buildBrief, briefLimits } from "../src/brief.ts";
 import { AGENT_COMMANDS, GLOBAL_AGENT_GUIDANCE } from "../src/prompts.ts";
 import { parseSlackMessageUrl, parseSlackSince } from "../skills/read-slack/scripts/read-slack.ts";
@@ -423,6 +425,79 @@ describe("providers, imports, setup, and CLI", () => {
     expect((store.db.query("SELECT count(*) AS count FROM events WHERE source='codex'").get() as { count: number }).count).toBe(1);
     expect(searchEvents(store, "final fix")).toHaveLength(1);
     store.close();
+  });
+
+  // @lat: [[tests#Provider Contracts#Session Archive]]
+  test("archives quiet agent logs as exact private copies that outlive their source", async () => {
+    const home = tempHome();
+    const root = join(home, "agent", "sessions");
+    mkdirSync(join(root, "project"), { recursive: true });
+    const log = join(root, "project", "session-1.jsonl");
+    const compressed = join(root, "rollout-2.jsonl.zst");
+    const active = join(root, "project", "active.jsonl");
+    const content = `${JSON.stringify({ type: "user", message: { role: "user", content: "Příliš žluťoučký kůň ".repeat(500) } })}\n`;
+    writeFileSync(log, content);
+    writeFileSync(compressed, zstdCompressSync(Buffer.from("already compressed")));
+    writeFileSync(active, "still being written\n");
+    const old = new Date(Date.now() - 11 * 60_000);
+    utimesSync(log, old, old);
+    utimesSync(compressed, old, old);
+    const sources = [{ provider: "codex", root, matches: (path: string) => /\.jsonl(?:\.zst)?$/.test(path) }];
+
+    const first = await archiveAgentLogs(home, { sources });
+    expect(first).toMatchObject({ scanned: 2, inserted: 2, duplicates: 0, warnings: [] });
+    const archivedLog = archivePathForSource(home, log, sources)!;
+    expect(archivedLog).toBe(join(home, "archive", "codex", "sessions", "project", "session-1.jsonl.zst"));
+    expect(zstdDecompressSync(readFileSync(archivedLog)).toString()).toBe(content);
+    expect(statSync(archivedLog).size).toBeLessThan(Buffer.byteLength(content));
+    expect(statSync(archivedLog).mode & 0o777).toBe(0o600);
+    expect(statSync(dirname(archivedLog)).mode & 0o777).toBe(0o700);
+    const archivedCompressed = archivePathForSource(home, compressed, sources)!;
+    expect(archivedCompressed.endsWith("rollout-2.jsonl.zst")).toBe(true);
+    expect(readFileSync(archivedCompressed).equals(readFileSync(compressed))).toBe(true);
+    expect(archivePathForSource(home, join(home, "elsewhere", "x.jsonl"), sources)).toBeNull();
+    expect(archiveStatus(home, sources)).toMatchObject({ files: 2, pending: 0 });
+
+    expect(await archiveAgentLogs(home, { sources })).toMatchObject({ inserted: 0, duplicates: 2 });
+
+    const grown = `${content}${JSON.stringify({ type: "assistant", message: { role: "assistant", content: "done" } })}\n`;
+    writeFileSync(log, grown);
+    const later = new Date(old.getTime() + 5_000);
+    utimesSync(log, later, later);
+    expect(archiveStatus(home, sources).pending).toBe(1);
+    expect(await archiveAgentLogs(home, { sources })).toMatchObject({ inserted: 1, duplicates: 1 });
+    expect(zstdDecompressSync(readFileSync(archivedLog)).toString()).toBe(grown);
+
+    rmSync(log);
+    rmSync(compressed);
+    expect(await archiveAgentLogs(home, { sources })).toMatchObject({ scanned: 0, inserted: 0 });
+    expect(zstdDecompressSync(readFileSync(archivedLog)).toString()).toBe(grown);
+    expect(existsSync(archivedCompressed)).toBe(true);
+    expect(BUILTIN_ADAPTERS.archive).toBe("fs-archive");
+    expect(defaultConfig().enabledProviders).toContain("archive");
+  });
+
+  // @lat: [[tests#Provider Contracts#Bounded Archive Sweep]]
+  test("archive runs stop at the source-byte budget and converge across runs", async () => {
+    const home = tempHome();
+    const root = join(home, "agent", "projects");
+    mkdirSync(root, { recursive: true });
+    const old = new Date(Date.now() - 11 * 60_000);
+    for (const name of ["a", "b", "c"]) {
+      writeFileSync(join(root, `${name}.jsonl`), "0123456789");
+      utimesSync(join(root, `${name}.jsonl`), old, old);
+    }
+    const sources = [{ provider: "claude-code", root, matches: (path: string) => path.endsWith(".jsonl") }];
+
+    const first = await archiveAgentLogs(home, { sources, maxBytes: 15 });
+    expect(first).toMatchObject({ scanned: 3, inserted: 2, duplicates: 0 });
+    expect(first.warnings).toHaveLength(1);
+    expect(first.warnings[0]).toContain("1 file(s) deferred");
+    expect(archiveStatus(home, sources)).toMatchObject({ files: 2, pending: 1 });
+
+    const second = await archiveAgentLogs(home, { sources, maxBytes: 1 });
+    expect(second).toMatchObject({ inserted: 1, duplicates: 2, warnings: [] });
+    expect(archiveStatus(home, sources)).toMatchObject({ files: 3, pending: 0 });
   });
 
   // @lat: [[tests#Provider Contracts#Bounded Agent Artifacts]]

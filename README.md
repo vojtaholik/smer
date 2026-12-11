@@ -27,6 +27,7 @@ smer turns logs your tools already produce into one private, structured timeline
 - Strict event validation, pre-insert secret redaction, project resolution, and source-aware dedupe.
 - Shell capture with exit code and duration; zsh history and git reflog backfill.
 - Bounded Claude Code, Codex, and Cursor transcript harvesters, plus content-free Cursor save metadata from local history.
+- Full-transcript archive: every Claude Code, Codex, and Cursor session log is copied into `~/.smer/archive` as zstd, so history survives each tool's own retention.
 - Figma desktop activity capture from recent document edit markers, with clean file/node deep links and no document contents.
 - Local image-save metadata from development roots, including path, size, dimensions, and project attribution without image contents.
 - Copy-then-read Arc, Chrome, and Chromium history harvesting with domain denylists.
@@ -89,7 +90,7 @@ smer pause 1h | smer resume
 smer providers [list|run ID|enable ID|disable ID|add ID|credential ID]
 smer workspace scan [ROOT]
 smer projects map NAME --path PATH [--domain DOMAIN] [--keyword WORD]
-smer backfill [all|shell|git|claude-code|codex|cursor|figma|browser]
+smer backfill [all|shell|git|claude-code|codex|cursor|figma|assets|browser|archive]
 smer import chatgpt EXPORT.zip
 smer import jsonl EVENTS.jsonl
 smer status --segment
@@ -177,6 +178,8 @@ smer providers run vercel
 Provider-specific endpoints can also be set in `~/.smer/config.toml`. Scan-heavy local providers default to two-minute intervals; poll intervals are never shorter than 60 seconds.
 
 Cursor is enabled by default and reads completed `.jsonl` or `.txt` transcripts under `~/.cursor/projects/*/agent-transcripts/` with the same 16 MB cap used by other agents. Each session event includes user requests, the final outcome, changed and consulted file paths, shell commands, tool counts, and failures. File contents and diff bodies are excluded. Recent sessions are left alone until they have been idle for ten minutes.
+
+The `archive` provider is enabled by default. Every ten minutes it copies agent logs that have been idle for ten minutes into `~/.smer/archive/<provider>/…`, compressed with zstd and mirroring the source layout. That covers Claude Code sessions, subagents, and spilled tool results, Codex rollouts (including Codex's own `.jsonl.zst` files, cloned as-is), and Cursor agent transcripts. Copies are never deleted, so a session stays readable after its tool prunes the original. Daemon runs archive at most 256 MB of source per run; `smer backfill archive` copies everything at once. `smer show EVENT_ID` adds `meta.archive_path` for sessions with a copy; read one with `zstd -dc PATH`. The archive is raw and unredacted, has no size cap, and is turned off with `smer providers disable archive`.
 
 Figma is enabled by default on macOS and polls `~/Library/Application Support/Figma/settings.json` every two minutes. It emits an `x-figma-file` event when a recent document's desktop `editedAt` marker advances. Events include the title, editor type, clean file/node link, and activity timestamps; transient viewport/session parameters, signed thumbnail URLs, and design contents are never stored. Because this is a private desktop schema rather than a supported Figma API, schema changes produce a provider warning instead of stopping the daemon. The marker can reflect document activity rather than a confirmed autosave by the current user.
 
@@ -273,6 +276,8 @@ This boundary is deliberate: smer captures and structures; the user's agent does
 ## Privacy and budgets
 
 The home directory is forced to mode `700`; config, prompts, and spool files use `600`. Redaction covers common API tokens, GitHub and AWS credentials, JWTs, valid card shapes, non-allowlisted emails, high-entropy tokens, and values adjacent to discovered env key names. `smer doctor` checks database integrity, FTS parity, WAL, provider health, daemon heartbeat, Codex log permissions, likely config secrets, daemon RSS, and estimated 24-hour writes.
+
+The session archive is the one place raw, unredacted content is stored: it mirrors agent logs already on disk, in `600` files, and sits outside the event write budget.
 
 Constitutional budgets are <100MB daemon RSS, <20MB event writes/day, no timer below 60 seconds, <5 seconds from spool to search, and <100ms search at 100k events. The included benchmark currently exercises the last target.
 

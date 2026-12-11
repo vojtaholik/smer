@@ -7,6 +7,7 @@ import { scanWorkspaces } from "./workspace.ts";
 import { scanBrowsers, scanClaude, scanCodex, scanCursor, scanGit, type ProviderRunResult } from "./local.ts";
 import { scanChatGPTInbox } from "../importers.ts";
 import { scanAssets } from "./assets.ts";
+import { ARCHIVE_RUN_BUDGET_BYTES, archiveAgentLogs } from "./archive.ts";
 
 export const BUILTIN_ADAPTERS: Record<string, string> = {
   workspace: "fs-scan",
@@ -19,6 +20,7 @@ export const BUILTIN_ADAPTERS: Record<string, string> = {
   assets: "fs-scan",
   chatgpt: "import-inbox",
   browser: "sqlite-tail",
+  archive: "fs-archive",
   vercel: "api-poll",
   github: "api-poll",
   inngest: "api-poll",
@@ -77,6 +79,7 @@ export async function runProvider(
     else if (id === "figma") result = scanFigma(store, config);
     else if (id === "assets") result = scanAssets(store, config, options.since);
     else if (id === "browser") result = scanBrowsers(store, config);
+    else if (id === "archive") result = await archiveAgentLogs(store.home, { maxBytes: ARCHIVE_RUN_BUDGET_BYTES });
     else if (["vercel", "github", "inngest", "fal", "slack"].includes(id)) {
       result = await pollCloudProvider(id as "vercel" | "github" | "inngest" | "fal" | "slack", store, config);
     } else if (id === "shell") {

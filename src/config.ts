@@ -23,6 +23,7 @@ export const DEFAULT_PROVIDERS = [
   "figma",
   "assets",
   "browser",
+  "archive",
 ];
 
 const CONFIG_VERSION = 2;
@@ -53,6 +54,7 @@ export function defaultConfig(): SmerConfig {
       figma: 120,
       assets: 120,
       browser: 120,
+      archive: 600,
       vercel: 600,
       github: 600,
       inngest: 600,
@@ -74,7 +76,7 @@ export function ensurePrivateDir(path: string): void {
 
 export function ensureLayout(home: string): void {
   ensurePrivateDir(home);
-  for (const dir of ["spool", "spool/rejected", "providers", "commands", "digests", "imports/chatgpt", "cache", "run"]) {
+  for (const dir of ["spool", "spool/rejected", "providers", "commands", "digests", "imports/chatgpt", "cache", "run", "archive"]) {
     ensurePrivateDir(join(home, dir));
   }
 }

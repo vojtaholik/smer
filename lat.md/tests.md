@@ -20,6 +20,14 @@ Multibyte agent output is truncated by UTF-8 bytes rather than JavaScript charac
 
 One unreadable or invalid agent artifact yields a bounded warning while other eligible artifacts complete ingestion and the provider remains available.
 
+### Session Archive
+
+Quiet agent logs become private zstd copies that decompress to the exact source bytes, compressed logs are copied unchanged, active logs wait, unchanged logs are skipped, changed logs are replaced, and copies survive source deletion.
+
+### Bounded Archive Sweep
+
+An archive run stops once its source-byte budget is spent yet always completes at least one file, reports the deferred count, and finishes the backlog on later runs.
+
 ### Slack User Context
 
 A read-only Slack user token captures non-member public channels, private conversations, DMs, human-readable authors, rich message metadata, and encountered thread replies while preserving pagination and per-conversation cursors.

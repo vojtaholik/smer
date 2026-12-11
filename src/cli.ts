@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { defaultHome, loadConfig, saveConfig } from "./config.ts";
 import { Store } from "./store.ts";
@@ -27,6 +27,7 @@ import { importChatGPT, importJsonl } from "./importers.ts";
 import { importZshHistory, scanBrowsers, scanClaude, scanCodex, scanCursor, scanGit } from "./providers/local.ts";
 import { scanFigma } from "./providers/figma.ts";
 import { scanAssets } from "./providers/assets.ts";
+import { archiveAgentLogs, archivePathForSource } from "./providers/archive.ts";
 import { scanWorkspaces } from "./providers/workspace.ts";
 import { BUILTIN_ADAPTERS, listProviders, runProvider } from "./providers/index.ts";
 import { loadCustomProviders } from "./providers/custom.ts";
@@ -178,6 +179,8 @@ async function main(): Promise<void> {
         if (!Number.isInteger(id)) throw new Error("Usage: smer show EVENT_ID");
         const event = store.getEvent(id);
         if (!event) throw new Error(`Event ${id} not found`);
+        const archived = typeof event.meta.jsonl_path === "string" ? archivePathForSource(store.home, event.meta.jsonl_path) : null;
+        if (archived && existsSync(archived)) event.meta.archive_path = archived;
         respond(ctx, "show", event, () => printEventDetail(event));
         break;
       }
@@ -260,6 +263,7 @@ async function main(): Promise<void> {
         if (["all", "figma"].includes(provider)) results.push(scanFigma(store, config, undefined, since));
         if (["all", "assets"].includes(provider)) results.push(scanAssets(store, config, since));
         if (["all", "browser"].includes(provider)) results.push(scanBrowsers(store, config));
+        if (["all", "archive"].includes(provider)) results.push(await archiveAgentLogs(store.home));
         if (!results.length) throw new Error(`Unknown backfill provider: ${provider}`);
         respond(ctx, "backfill", results, () => console.log(JSON.stringify(results, null, 2)), ["Run smer timeline"]);
         break;
@@ -716,7 +720,7 @@ Usage:
   smer providers add slack --user-token [--channels NAME,...]
   smer workspace scan [ROOT]
   smer projects [list|map NAME --path PATH --domain DOMAIN --keyword WORD]
-  smer backfill [all|shell|git|claude-code|codex|cursor|figma|assets|browser]
+  smer backfill [all|shell|git|claude-code|codex|cursor|figma|assets|browser|archive]
   smer import chatgpt EXPORT.zip
   smer import jsonl EVENTS.jsonl
   smer doctor

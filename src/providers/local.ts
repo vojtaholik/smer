@@ -834,7 +834,7 @@ function browserHistoryPaths(): string[] {
   return paths;
 }
 
-function recursiveFiles(root: string, maxDepth: number, depth = 0): string[] {
+export function recursiveFiles(root: string, maxDepth: number, depth = 0): string[] {
   if (!existsSync(root) || depth > maxDepth) return [];
   const output: string[] = [];
   let entries;

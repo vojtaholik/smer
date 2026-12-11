@@ -48,7 +48,7 @@ Local collectors cover shell history, git reflogs and emit-on-change working-sta
 
 Agent transcript capture reads bounded head and tail slices, produces UTF-8 byte-bounded summaries and metadata, and skips unchanged artifacts by signature. One malformed or oversized artifact becomes a bounded warning rather than making its provider unhealthy; systemic store and runtime failures still propagate.
 
-Claude, Codex, and Cursor own their raw source logs. smer never deletes, rewrites, or silently archives them; durable corpus summaries retain source pointers, and `smer doctor` reports external log growth so retention remains an explicit user decision.
+Claude, Codex, and Cursor own their raw source logs, and smer never deletes or rewrites them. Corpus summaries retain source pointers, [[architecture#Provider System#Session Archive]] keeps a full copy, and `smer doctor` reports external log growth and archive coverage.
 
 Git capture uses a durable two-repository-per-two-minutes round-robin sweep with per-project reflog cursors; explicit backfills still visit every repository. Working-state events record only branch, dirty-file count, ahead/behind counts, and stash depth. They never retain filenames, diffs, or file contents, and unchanged state does not emit another event.
 
@@ -65,6 +65,18 @@ Slack capture prefers a read-only user OAuth token, covering all public conversa
 Slack sweeps prioritize unseen conversations, then rotate through at most 50 conversations per run with a durable index. Requests have a 15-second deadline and one bounded rate-limit retry, so workspace-wide context converges without wedging the daemon. Optional allowlists narrow capture; bot tokens remain membership-limited.
 
 Custom providers use declarative API polling or JSONL tails where possible. Executables are the escape hatch and disable after five consecutive failures.
+
+### Session Archive
+
+The `archive` provider copies every quiet agent log into `~/.smer/archive` as zstd, so complete transcripts outlive the retention windows of the tools that wrote them. Events stay bounded summaries; the archive is the full record.
+
+[[src/providers/archive.ts#archiveAgentLogs]] covers Claude Code session and subagent `.jsonl` files plus spilled `tool-results`, Codex rollouts in both `.jsonl` and Codex's own `.jsonl.zst` form, and Cursor agent transcripts. The layout mirrors the source as `archive/<provider>/<root>/<relative path>.zst`; logs that are already compressed are cloned unchanged under the same name.
+
+The archived copy carries the source mtime and that is the only state: a matching mtime means current, so a deleted archive heals itself and no database rows are involved. A log is archived once it has been idle for ten minutes, and a changed log is recompressed whole into a `.partial` file and renamed, which stays correct even if a tool rewrites its log. Copies are never removed when the source disappears.
+
+Daemon runs stop after 256 MB of source bytes but always finish at least one file, so a backlog converges across ten-minute runs without holding the capture loop. `smer backfill archive` runs without a limit.
+
+`smer show` adds `meta.archive_path` when [[src/providers/archive.ts#archivePathForSource]] resolves the event's source log to an existing copy, giving agents the full transcript after the summary runs out. The pointer is computed at read time, so it never names a missing file.
 
 ## Retrieval Surfaces
 
@@ -103,6 +115,8 @@ The bundled `add-smer-provider` skill documents adapter selection, Keychain cred
 All state lives under `~/.smer` with private permissions, no telemetry, no screen capture, and no macOS TCC permissions.
 
 Constitutional limits are under 100 MB daemon RSS, under 0.3 percent steady CPU, under 20 MB event writes per day, no timer below 60 seconds, under 5 seconds to search, and under 100 ms search at 100k events.
+
+The session archive sits outside the event write budget and outside redaction: it holds raw, unredacted copies of logs that already exist on the same disk, in `600` files under `700` directories. It grows with agent usage and has no size cap; `smer providers disable archive` opts out.
 
 ## Legacy Compatibility
 

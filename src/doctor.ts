@@ -5,6 +5,7 @@ import type { SmerConfig } from "./types.ts";
 import type { Store } from "./store.ts";
 import { codexPermissionWarnings } from "./providers/local.ts";
 import { listProviders } from "./providers/index.ts";
+import { archiveStatus } from "./providers/archive.ts";
 
 export interface DoctorCheck {
   id: string;
@@ -124,6 +125,15 @@ export function doctor(store: Store, config: SmerConfig): { healthy: boolean; ch
   });
 
   const providerChecks = listProviders(store, config).filter((provider) => provider.enabled);
+  const archive = archiveStatus(store.home);
+  const archiveEnabled = providerChecks.some((provider) => provider.id === "archive");
+  checks.push({
+    id: "session-archive",
+    status: archiveEnabled ? "ok" : "warn",
+    message: archiveEnabled
+      ? `${archive.files} agent log file(s) archived in ${formatBytes(archive.bytes)}; ${archive.pending} pending`
+      : `Archive provider is disabled; ${archive.pending} agent log file(s) exist only in their source tool. Run smer providers enable archive`,
+  });
   const unhealthy = providerChecks.filter((provider) => !provider.healthy);
   const neverRun = providerChecks.filter((provider) => !provider.lastRun && !["shell", "chatgpt"].includes(provider.id));
   checks.push({
