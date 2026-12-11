@@ -8,6 +8,7 @@
   },
   "scripts": {
     "build": "bun build --compile --minify --outfile dist/smer src/cli.ts",
+    "sign": "codesign --force --sign 'smer local signing' --identifier dev.smer.cli dist/smer",
     "check": "bun build src/cli.ts --target=bun --outdir=/tmp/smer-check",
     "test": "bun test",
     "smoke": "bun test test/smoke.test.ts",

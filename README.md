@@ -53,6 +53,16 @@ install -m 755 dist/smer ~/.local/bin/smer
 smer setup --dev-root ~/Developer
 ```
 
+On macOS, sign the build before installing it when you use browser capture. A privacy grant such as Full Disk Access is tied to the binary's signature, and an unsigned build gets a new one on every rebuild, which drops the grant. Create a local signing identity once, then sign each build:
+
+```sh
+sh scripts/create-signing-identity.sh
+bun run build && bun run sign
+install -m 755 dist/smer ~/.local/bin/smer
+```
+
+The identity is a self-signed certificate named `smer local signing` in your login keychain. It is valid only on your machine.
+
 The included Homebrew formula installs the signed-off release artifact once `v0.1.0` is published:
 
 ```sh

@@ -40,6 +40,12 @@ Historical project repairs stream event metadata in bounded pages, apply updates
 
 External emitters use [[src/spool.ts#spoolEvent]] so validated events reach disk safely. [[src/spool.ts#drainSpool]] recovers interrupted files, batches inserts, and quarantines rejected lines for review.
 
+### Stable Binary Identity
+
+Source builds on macOS are signed with a self-signed identity so a privacy grant survives a rebuild.
+
+macOS ties grants such as Full Disk Access to a binary's code signature. A compiled Bun binary carries an ad-hoc signature that changes with every build, so each reinstall silently drops the grant and browser capture fails. `scripts/create-signing-identity.sh` creates the `smer local signing` certificate in the login keychain once, and `bun run sign` signs `dist/smer` with it under the identifier `dev.smer.cli`. The signature's designated requirement is then the identifier plus that certificate, which is the same for every build.
+
 ## Provider System
 
 Built-in and custom collectors share health and cursor state through [[src/providers/index.ts#runProvider]]. One provider failure never stops unrelated capture.
