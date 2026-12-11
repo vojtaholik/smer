@@ -1,11 +1,28 @@
 import { existsSync, readdirSync, statSync } from "node:fs";
-import { basename, dirname, extname, join, resolve } from "node:path";
+import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import type { SmerConfig } from "../types.ts";
 import type { Store } from "../store.ts";
-import { contentHash, ingestEvent } from "../events.ts";
+import { boundedStrings } from "../bounds.ts";
+import { contentHash, ingestEvent, resolveProjectEvidence } from "../events.ts";
 import type { ProviderRunResult } from "./local.ts";
 
 const ASSET_EXTENSIONS = new Set([".avif", ".gif", ".heic", ".jpeg", ".jpg", ".png", ".svg", ".webp"]);
+
+/** Saves are grouped per project and clock hour; one icon pack or render run becomes one event, not thousands. */
+const BURST_SECONDS = 3600;
+const MAX_LISTED_FILES = 50;
+
+interface SavedAsset {
+  path: string;
+  bytes: number;
+  savedAt: number;
+}
+
+interface AssetBurst {
+  project: string | null;
+  hour: number;
+  files: SavedAsset[];
+}
 
 // @lat: [[architecture#System Architecture#Provider System]]
 export function scanAssets(
@@ -17,13 +34,17 @@ export function scanAssets(
   const result: ProviderRunResult = { provider: "assets", scanned: 0, inserted: 0, duplicates: 0, warnings: [] };
   const now = Math.floor(Date.now() / 1000);
   const previous = Number(store.providerState("assets")?.cursor || 0);
-  const windowStart = since ?? (previous ? Math.max(0, previous - 60) : now - 86400);
+  // Every scan starts at an hour boundary, so each burst it touches is recomputed whole from the filesystem.
+  const requested = since ?? (previous ? Math.max(0, previous - 60) : now - 86400);
+  const windowStart = requested - (requested % BURST_SECONDS);
   const paths = candidatePaths || discoverRecentAssets(assetRoots(config), windowStart, config.excludedRoots, result.warnings);
 
-  for (const rawPath of [...new Set(paths)]) {
+  const projects = store.projects();
+  const projectByDirectory = new Map<string, string | null>();
+  const bursts = new Map<string, AssetBurst>();
+  for (const rawPath of new Set(paths)) {
     const path = resolve(rawPath);
-    const extension = extname(path).toLowerCase();
-    if (!ASSET_EXTENSIONS.has(extension) || isExcluded(path, config.excludedRoots)) continue;
+    if (!ASSET_EXTENSIONS.has(extname(path).toLowerCase()) || isExcluded(path, config.excludedRoots)) continue;
     let stat: ReturnType<typeof statSync>;
     try {
       stat = statSync(path);
@@ -31,41 +52,83 @@ export function scanAssets(
       continue;
     }
     if (!stat.isFile()) continue;
-    const modifiedAt = Math.floor(stat.mtimeMs / 1000);
-    if (modifiedAt < windowStart || modifiedAt > now + 300) continue;
+    const savedAt = Math.floor(stat.mtimeMs / 1000);
+    if (savedAt < windowStart || savedAt > now + 300) continue;
 
     result.scanned += 1;
-    const dimensions = imageDimensions(path);
-    const displayName = basename(path).replaceAll("@", " at ");
-    const inserted = ingestEvent(
+    const directory = dirname(path);
+    if (!projectByDirectory.has(directory)) projectByDirectory.set(directory, resolveProjectEvidence({ cwd: directory }, projects));
+    const project = projectByDirectory.get(directory) ?? null;
+    const hour = Math.floor(savedAt / BURST_SECONDS);
+    const key = `${project ?? `directory:${directory}`}:${hour}`;
+    const burst = bursts.get(key) ?? { project, hour, files: [] };
+    burst.files.push({ path, bytes: stat.size, savedAt });
+    bursts.set(key, burst);
+  }
+
+  for (const [key, burst] of bursts) {
+    const hash = contentHash("asset-burst", key);
+    const files = burst.files.sort((left, right) => right.savedAt - left.savedAt || left.path.localeCompare(right.path));
+    const bytes = files.reduce((total, file) => total + file.bytes, 0);
+    const existing = store.db.query("SELECT meta FROM events WHERE content_hash = ?").get(hash) as { meta: string } | null;
+    if (existing) {
+      const meta = JSON.parse(existing.meta) as Record<string, unknown>;
+      if (meta.count === files.length && meta.bytes === bytes && meta.last_saved_at === files[0].savedAt) {
+        result.duplicates += 1;
+        continue;
+      }
+    }
+    const root = commonDirectory(files.map((file) => dirname(file.path)));
+    const listed = boundedStrings(files.map((file) => relative(root, file.path)), { maxItems: MAX_LISTED_FILES, maxBytes: 16 * 1024, maxItemBytes: 512 });
+    const extensions: Record<string, number> = {};
+    for (const file of files) {
+      const extension = extname(file.path).toLowerCase();
+      extensions[extension] = (extensions[extension] || 0) + 1;
+    }
+    const names = listed.values.map((name) => name.replaceAll("@", " at "));
+    const ingested = ingestEvent(
       store,
       config,
       {
-        ts: modifiedAt,
+        ts: files[0].savedAt,
         source: "assets",
         kind: "x-asset-save",
-        project: null,
-        title: `Saved asset: ${displayName}`.slice(0, 240),
-        text: `${displayName}\nLocal asset saved\n${dirname(path)}`,
+        project: burst.project,
+        title: (files.length === 1 ? `Saved asset: ${names[0]}` : `Saved ${files.length} assets in ${burst.project ?? basename(root)}`).slice(0, 240),
+        text: [...names, files.length > names.length ? `and ${files.length - names.length} more` : "", "Local assets saved", root].filter(Boolean).join("\n"),
         meta: {
-          cwd: dirname(path),
-          path,
-          extension,
-          bytes: stat.size,
-          width: dimensions.width,
-          height: dimensions.height,
+          cwd: root,
+          count: files.length,
+          bytes,
+          directories: new Set(files.map((file) => dirname(file.path))).size,
+          extensions,
+          files: listed.values,
+          first_saved_at: files.at(-1)!.savedAt,
+          last_saved_at: files[0].savedAt,
+          truncated: files.length > listed.values.length,
           content_captured: false,
           activity_basis: "filesystem-mtime",
         },
       },
-      { contentHash: contentHash("asset-save", `${path}:${stat.mtimeMs}:${stat.size}`), upsert: true },
+      { contentHash: hash, upsert: true },
     );
-    if (inserted.duplicate) result.duplicates += 1;
+    if (ingested.duplicate) result.duplicates += 1;
     else result.inserted += 1;
   }
 
   result.cursor = String(now);
   return result;
+}
+
+function commonDirectory(directories: string[]): string {
+  let shared = directories[0].split("/");
+  for (const directory of directories) {
+    const segments = directory.split("/");
+    let length = 0;
+    while (length < shared.length && length < segments.length && shared[length] === segments[length]) length += 1;
+    shared = shared.slice(0, length);
+  }
+  return shared.join("/") || "/";
 }
 
 function assetRoots(config: SmerConfig): string[] {
@@ -115,17 +178,6 @@ function walkRecentAssets(root: string, since: number, excluded: string[]): stri
     }
   }
   return output;
-}
-
-function imageDimensions(path: string): { width: number | null; height: number | null } {
-  if (process.platform !== "darwin") return { width: null, height: null };
-  const result = Bun.spawnSync(["sips", "-g", "pixelWidth", "-g", "pixelHeight", path], { stdout: "pipe", stderr: "ignore" });
-  if (result.exitCode !== 0) return { width: null, height: null };
-  const output = result.stdout.toString();
-  return {
-    width: Number(output.match(/pixelWidth:\s*(\d+)/)?.[1]) || null,
-    height: Number(output.match(/pixelHeight:\s*(\d+)/)?.[1]) || null,
-  };
 }
 
 function isExcluded(path: string, excluded: string[]): boolean {

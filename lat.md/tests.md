@@ -76,6 +76,10 @@ Legacy generated 60-second intervals migrate to the two-minute scan-heavy defaul
 
 Image save events retain filesystem metadata and project attribution while excluding image bytes from the event corpus, and repeated scans deduplicate an unchanged file version.
 
+### Asset Burst Collapse
+
+Saves across several directories of one project within a clock hour become a single event with exact counts and a bounded file list; another hour or an unattributed directory gets its own event, and a later save updates the burst in place.
+
 ## Import And Setup
 
 ChatGPT conversation ids upsert across manual and inbox imports, and unchanged inbox files are skipped. Setup installs agent prompts and project metadata without touching launchd or zsh when explicitly opted out.

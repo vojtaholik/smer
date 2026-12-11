@@ -32,7 +32,7 @@ smer turns logs your tools already produce into one private, structured timeline
 - Idempotent claude.ai export import with the same private inbox flow as ChatGPT.
 - Full-transcript archive: every Claude Code, Codex, and Cursor session log is copied into `~/.smer/archive` as zstd, so history survives each tool's own retention.
 - Figma desktop activity capture from recent document edit markers, with clean file/node deep links and no document contents.
-- Local image-save metadata from development roots, including path, size, dimensions, and project attribution without image contents.
+- Local image-save bursts from development roots: one event per project and hour with counts, sizes, and file names, without image contents.
 - Copy-then-read Arc, Chrome, and Chromium history harvesting with domain denylists.
 - Workspace discovery from git, package manifests, Vercel, and Wrangler metadata. `.env` bytes after `=` are discarded; only key names are retained for redaction and provider suggestions.
 - Vercel, GitHub, Inngest, fal.ai, and Slack polling with credentials held in macOS Keychain.
@@ -203,7 +203,7 @@ The `archive` provider is enabled by default. Every ten minutes it copies agent 
 
 Figma is enabled by default on macOS and polls `~/Library/Application Support/Figma/settings.json` every two minutes. It emits an `x-figma-file` event when a recent document's desktop `editedAt` marker advances. Events include the title, editor type, clean file/node link, and activity timestamps; transient viewport/session parameters, signed thumbnail URLs, and design contents are never stored. Because this is a private desktop schema rather than a supported Figma API, schema changes produce a provider warning instead of stopping the daemon. The marker can reflect document activity rather than a confirmed autosave by the current user.
 
-Assets are enabled by default and poll configured development roots every two minutes. New or modified PNG, JPEG, WebP, GIF, AVIF, HEIC, and SVG files emit `x-asset-save` events containing filesystem metadata and project attribution. Image bytes, OCR, thumbnails, and visual embeddings are never stored. On macOS the collector uses Spotlight metadata search to avoid recursively walking every project each cycle.
+Assets are enabled by default and poll configured development roots every two minutes. New or modified PNG, JPEG, WebP, GIF, AVIF, HEIC, and SVG files are recorded as one `x-asset-save` event per project and clock hour, with the file count, total size, extension breakdown, and up to 50 file names. A single export stays one named event; an unpacked icon set or a render run is also one event instead of thousands. Image bytes, dimensions, OCR, thumbnails, and visual embeddings are never stored. On macOS the collector uses Spotlight metadata search to avoid recursively walking every project each cycle.
 
 Slack is opt-in. The recommended setup is a workspace-internal app with a user OAuth token and these user scopes: `channels:read`, `channels:history`, `groups:read`, `groups:history`, `im:read`, `im:history`, `mpim:read`, `mpim:history`, and `users:read`. No bot scopes or channel invitations are required, and smer never requests `chat:write`.
 

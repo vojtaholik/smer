@@ -188,10 +188,7 @@ function watchLine(event: StoredEvent, width: number): string {
   const time = new Date(event.ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
   const project = (event.project || "-").padEnd(16).slice(0, 16);
   const source = event.source.padEnd(12).slice(0, 12);
-  const title = event.kind === "x-asset-save" && typeof event.meta.path === "string"
-    ? `Saved asset: ${event.meta.path.split("/").at(-1)}`
-    : event.title;
-  return truncate(`${ESC}2m${time}${ESC}0m  ${project}  ${source}  #${event.id} ${title}`, width);
+  return truncate(`${ESC}2m${time}${ESC}0m  ${project}  ${source}  #${event.id} ${event.title}`, width);
 }
 
 function sendNotification(title: string, message: string): void {

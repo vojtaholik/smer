@@ -58,7 +58,9 @@ ChatGPT and claude.ai use private import inboxes because neither exposes a suppo
 
 Figma polling reads recent-tab metadata from the desktop app's private `settings.json` and advances a per-file `editedAt` cursor. Events retain clean file/node links and timestamp metadata, but omit viewport state, session parameters, signed thumbnail URLs, and document contents. Missing or changed desktop state degrades to a warning because the schema is not a supported Figma API.
 
-Asset polling uses filesystem metadata search under configured development roots. It records image paths, modification times, dimensions, sizes, and project attribution without storing image bytes, OCR, thumbnails, or visual embeddings.
+Asset polling uses filesystem metadata search under configured development roots and records saves as bursts: [[src/providers/assets.ts#scanAssets]] emits one `x-asset-save` event per project and clock hour, so an unpacked icon set or a render run is one event instead of thousands. Saves outside any project group by directory.
+
+A burst event carries the file count, total bytes, directory count, per-extension counts, first and last save time, and up to 50 file names relative to their common directory. It stores no image bytes, dimensions, OCR, thumbnails, or visual embeddings. Each scan starts at an hour boundary and recomputes every burst it touches from the filesystem, so the event is updated in place without counters or cursors that could drift, and an unchanged burst is not rewritten.
 
 Cursor creates one bounded event per completed Agent session and one lightweight event per saved project file found in its local-history indexes. Save events retain path and timestamp metadata but never read snapshot contents or diff bodies.
 

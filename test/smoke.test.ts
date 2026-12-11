@@ -1053,9 +1053,57 @@ describe("providers, imports, setup, and CLI", () => {
     expect(second).toMatchObject({ scanned: 1, duplicates: 1 });
     const saved = searchEvents(store, '"hero-export"')[0];
     expect(saved).toMatchObject({ source: "assets", kind: "x-asset-save", project: "asset-project" });
-    expect(saved?.meta).toMatchObject({ path: image, extension: ".png", content_captured: false, activity_basis: "filesystem-mtime" });
+    expect(saved?.meta).toMatchObject({ cwd: project, count: 1, files: ["hero-export@2x.png"], extensions: { ".png": 1 }, content_captured: false, activity_basis: "filesystem-mtime" });
     expect(saved?.title).toContain("hero-export at 2x.png");
     expect(saved?.text).not.toContain("iVBOR");
+    store.close();
+  });
+
+  // @lat: [[tests#Provider Contracts#Asset Burst Collapse]]
+  test("collapses asset saves into one event per project and hour", () => {
+    const home = tempHome();
+    const project = join(home, "Developer", "sticker-shop");
+    const loose = join(home, "Developer", "scratch");
+    const store = new Store(home);
+    store.upsertProject({ name: "sticker-shop", path: project, domains: [], keywords: [] });
+    const config = { ...defaultConfig(), devRoots: [home] };
+    const hour = Math.floor(Date.now() / 1000 / 3600) * 3600;
+    const save = (path: string, at: number, content = "png"): string => {
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, content);
+      utimesSync(path, at, at);
+      return path;
+    };
+    const burst = [
+      ...Array.from({ length: 60 }, (_, index) => save(join(project, "public", "icons", `icon-${String(index).padStart(2, "0")}.svg`), hour - 7200 + index)),
+      save(join(project, "out", "frames", "frame-001.png"), hour - 7200 + 90),
+    ];
+    const nextHour = save(join(project, "public", "hero.png"), hour - 3600 + 5);
+    const unattributed = [save(join(loose, "a.png"), hour - 7200 + 10), save(join(loose, "b.png"), hour - 7200 + 20)];
+    const all = [...burst, nextHour, ...unattributed];
+
+    const first = scanAssets(store, config, hour - 7200, all);
+    expect(first).toMatchObject({ scanned: 64, inserted: 3, duplicates: 0 });
+    expect(scanAssets(store, config, hour - 7200, all)).toMatchObject({ scanned: 64, inserted: 0, duplicates: 3 });
+
+    const events = store.db
+      .query("SELECT title, ts, project, text, meta FROM events WHERE source = 'assets' ORDER BY title")
+      .all() as Array<{ title: string; ts: number; project: string | null; text: string; meta: string }>;
+    expect(events.map((row) => row.title)).toEqual(["Saved 2 assets in scratch", "Saved 61 assets in sticker-shop", "Saved asset: hero.png"]);
+    const collapsed = events[1];
+    expect(collapsed).toMatchObject({ project: "sticker-shop", ts: hour - 7200 + 90 });
+    const meta = JSON.parse(collapsed.meta);
+    expect(meta).toMatchObject({ cwd: project, count: 61, bytes: 183, directories: 2, extensions: { ".svg": 60, ".png": 1 }, truncated: true, first_saved_at: hour - 7200, last_saved_at: hour - 7200 + 90 });
+    expect(meta.files).toHaveLength(50);
+    expect(meta.files[0]).toBe("out/frames/frame-001.png");
+    expect(collapsed.text).toContain("and 11 more");
+    expect(searchEvents(store, '"icon-59"')).toHaveLength(1);
+
+    save(join(project, "public", "icons", "icon-late.svg"), hour - 7200 + 300);
+    const grown = scanAssets(store, config, hour - 7200, [...all, join(project, "public", "icons", "icon-late.svg")]);
+    expect(grown).toMatchObject({ inserted: 0, duplicates: 3 });
+    const rows = store.db.query("SELECT title FROM events WHERE source = 'assets' ORDER BY title").all() as Array<{ title: string }>;
+    expect(rows.map((row) => row.title)).toEqual(["Saved 2 assets in scratch", "Saved 62 assets in sticker-shop", "Saved asset: hero.png"]);
     store.close();
   });
 
