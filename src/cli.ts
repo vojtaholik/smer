@@ -20,19 +20,24 @@ import {
   installPulseAutomation,
   removePulseAutomation,
   pulseAutomationStatus,
+  contextHookStatus,
+  installContextHook,
+  removeContextHook,
   shellHookSnippet,
 } from "./setup.ts";
 import { runPulse, runWatch } from "./monitor.ts";
-import { importChatGPT, importJsonl } from "./importers.ts";
+import { importChatGPT, importClaude, importJsonl } from "./importers.ts";
 import { importZshHistory, scanBrowsers, scanClaude, scanCodex, scanCursor, scanGit } from "./providers/local.ts";
 import { scanFigma } from "./providers/figma.ts";
 import { scanAssets } from "./providers/assets.ts";
 import { archiveAgentLogs, archivePathForSource } from "./providers/archive.ts";
+import { indexAgentPrompts } from "./providers/prompts.ts";
 import { scanWorkspaces } from "./providers/workspace.ts";
 import { BUILTIN_ADAPTERS, listProviders, runProvider } from "./providers/index.ts";
 import { loadCustomProviders } from "./providers/custom.ts";
 import { storeKeychainToken } from "./providers/cloud.ts";
 import { buildBrief } from "./brief.ts";
+import { buildReentryContext, renderReentryContext } from "./context.ts";
 
 const VERSION = "0.1.0";
 const BOOLEAN_FLAGS = new Set([
@@ -44,6 +49,7 @@ const BOOLEAN_FLAGS = new Set([
   "install-shell",
   "no-launchd",
   "no-backfill",
+  "hook",
   "token-stdin",
   "notify",
 ]);
@@ -174,6 +180,22 @@ async function main(): Promise<void> {
         respond(ctx, "brief", result, () => printBrief(result), ["Inspect evidence with smer show EVENT_ID"]);
         break;
       }
+      case "context": {
+        // As a SessionStart hook this must never fail a session or add text when there is nothing to say.
+        const hook = boolFlag(args, "hook");
+        try {
+          const context = buildReentryContext(store, resolve(stringFlag(args, "cwd") || process.cwd()));
+          const text = context ? renderReentryContext(context) : "";
+          if (hook) {
+            if (text) console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: text } }));
+          } else {
+            respond(ctx, "context", context, () => console.log(text || "No recent smer context for this directory."));
+          }
+        } catch (error) {
+          if (!hook) throw error;
+        }
+        break;
+      }
       case "show": {
         const id = Number(args.positionals[0]);
         if (!Number.isInteger(id)) throw new Error("Usage: smer show EVENT_ID");
@@ -257,13 +279,14 @@ async function main(): Promise<void> {
         if (["all", "workspace"].includes(provider)) results.push(await scanWorkspaces(store, config));
         if (["all", "shell"].includes(provider)) results.push(importZshHistory(store, config, stringFlag(args, "path"), since));
         if (["all", "git"].includes(provider)) results.push(scanGit(store, config, since));
-        if (["all", "claude-code"].includes(provider)) results.push(scanClaude(store, config));
-        if (["all", "codex"].includes(provider)) results.push(scanCodex(store, config));
+        if (["all", "claude-code"].includes(provider)) results.push(scanClaude(store, config, since));
+        if (["all", "codex"].includes(provider)) results.push(scanCodex(store, config, since));
         if (["all", "cursor"].includes(provider)) results.push(scanCursor(store, config, since));
         if (["all", "figma"].includes(provider)) results.push(scanFigma(store, config, undefined, since));
         if (["all", "assets"].includes(provider)) results.push(scanAssets(store, config, since));
         if (["all", "browser"].includes(provider)) results.push(scanBrowsers(store, config));
         if (["all", "archive"].includes(provider)) results.push(await archiveAgentLogs(store.home));
+        if (["all", "prompts"].includes(provider)) results.push(await indexAgentPrompts(store, config));
         if (!results.length) throw new Error(`Unknown backfill provider: ${provider}`);
         respond(ctx, "backfill", results, () => console.log(JSON.stringify(results, null, 2)), ["Run smer timeline"]);
         break;
@@ -271,9 +294,11 @@ async function main(): Promise<void> {
       case "import": {
         const type = args.positionals.shift();
         const path = args.positionals.shift();
-        if (!type || !path) throw new Error("Usage: smer import chatgpt EXPORT.zip | smer import jsonl EVENTS.jsonl");
+        if (!type || !path) throw new Error("Usage: smer import chatgpt|claude EXPORT.zip | smer import jsonl EVENTS.jsonl");
         const result = type === "chatgpt"
           ? importChatGPT(store, config, resolve(path))
+          : type === "claude"
+            ? importClaude(store, config, resolve(path))
           : type === "jsonl"
             ? importJsonl(store, config, resolve(path))
             : (() => { throw new Error(`Unknown import type: ${type}`); })();
@@ -302,7 +327,15 @@ async function main(): Promise<void> {
           } else throw new Error("Usage: smer automation pulse [enable --every 5m|disable|status]");
           break;
         }
-        if (target !== "digest") throw new Error("Usage: smer automation [digest|pulse] [enable|disable|status]");
+        if (target === "context") {
+          if (!["enable", "disable", "status"].includes(action)) throw new Error("Usage: smer automation context [enable|disable|status]");
+          const result = action === "enable" ? installContextHook() : action === "disable" ? removeContextHook() : contextHookStatus();
+          respond(ctx, `automation context ${action}`, result, () => {
+            for (const item of result) console.log(`${item.installed ? "on " : "off"} ${item.agent.padEnd(12)} ${item.path}`);
+          });
+          break;
+        }
+        if (target !== "digest") throw new Error("Usage: smer automation [digest|pulse|context] [enable|disable|status]");
         if (action === "enable") {
           const result = installDigestAutomation(store.home, stringFlag(args, "at") || "18:00", stringFlag(args, "agent-path"));
           respond(ctx, "automation digest enable", result, () => console.log(`daily digest scheduled for ${result.time}`));
@@ -720,13 +753,16 @@ Usage:
   smer providers add slack --user-token [--channels NAME,...]
   smer workspace scan [ROOT]
   smer projects [list|map NAME --path PATH --domain DOMAIN --keyword WORD]
-  smer backfill [all|shell|git|claude-code|codex|cursor|figma|assets|browser|archive]
+  smer backfill [all|shell|git|claude-code|codex|cursor|figma|assets|browser|archive|prompts]
   smer import chatgpt EXPORT.zip
+  smer import claude EXPORT.zip
   smer import jsonl EVENTS.jsonl
   smer doctor
   smer daemon
   smer automation digest [enable --at 18:00|disable|status]
   smer automation pulse [enable --every 5m|disable|status]
+  smer automation context [enable|disable|status]
+  smer context [--cwd PATH]
   smer pulse [--notify]
   smer status --segment
   smer commands install [--source PATH]

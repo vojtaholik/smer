@@ -414,6 +414,80 @@ export function pulseAutomationStatus(): { installed: boolean; path: string } {
   return { installed: existsSync(path), path };
 }
 
+export interface ContextHookStatus {
+  agent: string;
+  path: string;
+  installed: boolean;
+}
+
+interface HookGroup {
+  matcher?: string;
+  hooks?: Array<{ type?: string; command?: string; timeout?: number }>;
+}
+
+const CONTEXT_HOOK_ARGS = "context --hook";
+
+/** Claude Code and Codex share one hook schema; only the file that holds it differs. */
+export function contextHookFiles(userHome = homedir()): Array<{ agent: string; path: string }> {
+  return [
+    { agent: "claude-code", path: join(userHome, ".claude", "settings.json") },
+    { agent: "codex", path: join(userHome, ".codex", "hooks.json") },
+  ];
+}
+
+function isContextHook(command: string | undefined): boolean {
+  return Boolean(command?.trimEnd().endsWith(` ${CONTEXT_HOOK_ARGS}`));
+}
+
+function readHookFile(path: string): Record<string, unknown> {
+  if (!existsSync(path)) return {};
+  const parsed = JSON.parse(readFileSync(path, "utf8"));
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error(`${path} is not a JSON object`);
+  return parsed as Record<string, unknown>;
+}
+
+function sessionStartGroups(settings: Record<string, unknown>): HookGroup[] {
+  const hooks = settings.hooks as Record<string, unknown> | undefined;
+  return Array.isArray(hooks?.SessionStart) ? hooks.SessionStart as HookGroup[] : [];
+}
+
+/** Rewrites one agent's SessionStart hooks without the smer entry, then adds it back when `command` is given. */
+function writeContextHook(path: string, command: string | null): void {
+  const settings = readHookFile(path);
+  const groups = sessionStartGroups(settings)
+    .map((group) => ({ ...group, hooks: (group.hooks || []).filter((hook) => !isContextHook(hook.command)) }))
+    .filter((group) => group.hooks.length);
+  if (command) groups.push({ hooks: [{ type: "command", command, timeout: 10 }] });
+  const hooks = { ...(settings.hooks as Record<string, unknown> | undefined) };
+  if (groups.length) hooks.SessionStart = groups;
+  else delete hooks.SessionStart;
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, `${JSON.stringify({ ...settings, hooks }, null, 2)}\n`);
+}
+
+export function contextHookStatus(files = contextHookFiles()): ContextHookStatus[] {
+  return files.map((file) => ({
+    ...file,
+    installed: sessionStartGroups(readHookFile(file.path)).some((group) => (group.hooks || []).some((hook) => isContextHook(hook.command))),
+  }));
+}
+
+/** Adds a SessionStart hook to each installed agent so new sessions open with this project's recent work. */
+export function installContextHook(files = contextHookFiles()): ContextHookStatus[] {
+  const command = [...cliArguments().map(shellQuote), CONTEXT_HOOK_ARGS].join(" ");
+  for (const file of files) {
+    if (existsSync(dirname(file.path))) writeContextHook(file.path, command);
+  }
+  return contextHookStatus(files);
+}
+
+export function removeContextHook(files = contextHookFiles()): ContextHookStatus[] {
+  for (const file of files) {
+    if (existsSync(file.path)) writeContextHook(file.path, null);
+  }
+  return contextHookStatus(files);
+}
+
 function daemonArguments(): string[] {
   return [...cliArguments(), "daemon"];
 }

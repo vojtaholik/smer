@@ -5,9 +5,10 @@ import { loadCustomProviders, runCustomProvider } from "./custom.ts";
 import { scanFigma } from "./figma.ts";
 import { scanWorkspaces } from "./workspace.ts";
 import { scanBrowsers, scanClaude, scanCodex, scanCursor, scanGit, type ProviderRunResult } from "./local.ts";
-import { scanChatGPTInbox } from "../importers.ts";
+import { scanChatGPTInbox, scanClaudeInbox } from "../importers.ts";
 import { scanAssets } from "./assets.ts";
 import { ARCHIVE_RUN_BUDGET_BYTES, archiveAgentLogs } from "./archive.ts";
+import { PROMPT_RUN_BUDGET_BYTES, indexAgentPrompts } from "./prompts.ts";
 
 export const BUILTIN_ADAPTERS: Record<string, string> = {
   workspace: "fs-scan",
@@ -19,8 +20,10 @@ export const BUILTIN_ADAPTERS: Record<string, string> = {
   figma: "json-poll",
   assets: "fs-scan",
   chatgpt: "import-inbox",
+  claude: "import-inbox",
   browser: "sqlite-tail",
   archive: "fs-archive",
+  prompts: "archive-index",
   vercel: "api-poll",
   github: "api-poll",
   inngest: "api-poll",
@@ -76,10 +79,12 @@ export async function runProvider(
     else if (id === "codex") result = scanCodex(store, config);
     else if (id === "cursor") result = scanCursor(store, config, options.since);
     else if (id === "chatgpt") result = scanChatGPTInbox(store, config);
+    else if (id === "claude") result = scanClaudeInbox(store, config);
     else if (id === "figma") result = scanFigma(store, config);
     else if (id === "assets") result = scanAssets(store, config, options.since);
     else if (id === "browser") result = scanBrowsers(store, config);
     else if (id === "archive") result = await archiveAgentLogs(store.home, { maxBytes: ARCHIVE_RUN_BUDGET_BYTES });
+    else if (id === "prompts") result = await indexAgentPrompts(store, config, { maxBytes: PROMPT_RUN_BUDGET_BYTES });
     else if (["vercel", "github", "inngest", "fal", "slack"].includes(id)) {
       result = await pollCloudProvider(id as "vercel" | "github" | "inngest" | "fal" | "slack", store, config);
     } else if (id === "shell") {

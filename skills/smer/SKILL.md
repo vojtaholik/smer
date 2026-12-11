@@ -44,6 +44,7 @@ Use `smer projects list --json` to resolve project names when needed. Build a ch
 ## Query Guidance
 
 - Use FTS5 operators such as `term1 OR term2` and quoted phrases such as `"exact phrase"`.
+- Search what the user asked agents with `--kind x-agent-prompt`: one event per typed prompt, with its own timestamp and `meta.session_id`. Use it to find when and where something was requested, then open the session.
 - Search Slack with `--source slack --kind x-slack-message`. Search an agent with `--source chatgpt|claude-code|codex|cursor --kind agent_session`; source names are filters, not FTS terms.
 - Use `--source cursor --kind x-file-edit` to connect files saved in Cursor with nearby git, shell, and agent events. These events contain paths and timestamps, never file contents.
 - Use several small searches with synonyms when the user's language may differ from event text.

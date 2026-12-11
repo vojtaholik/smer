@@ -27,6 +27,9 @@ smer turns logs your tools already produce into one private, structured timeline
 - Strict event validation, pre-insert secret redaction, project resolution, and source-aware dedupe.
 - Shell capture with exit code and duration; zsh history and git reflog backfill.
 - Bounded Claude Code, Codex, and Cursor transcript harvesters, plus content-free Cursor save metadata from local history.
+- Every prompt you typed to Claude Code, Codex, or Cursor is its own searchable `x-agent-prompt` event, indexed from the archive.
+- `smer context` and an opt-in SessionStart hook open each new agent session with the project's recent sessions, requests, and unfinished git state.
+- Idempotent claude.ai export import with the same private inbox flow as ChatGPT.
 - Full-transcript archive: every Claude Code, Codex, and Cursor session log is copied into `~/.smer/archive` as zstd, so history survives each tool's own retention.
 - Figma desktop activity capture from recent document edit markers, with clean file/node deep links and no document contents.
 - Local image-save metadata from development roots, including path, size, dimensions, and project attribution without image contents.
@@ -90,14 +93,17 @@ smer pause 1h | smer resume
 smer providers [list|run ID|enable ID|disable ID|add ID|credential ID]
 smer workspace scan [ROOT]
 smer projects map NAME --path PATH [--domain DOMAIN] [--keyword WORD]
-smer backfill [all|shell|git|claude-code|codex|cursor|figma|assets|browser|archive]
+smer backfill [all|shell|git|claude-code|codex|cursor|figma|assets|browser|archive|prompts]
 smer import chatgpt EXPORT.zip
+smer import claude EXPORT.zip
 smer import jsonl EVENTS.jsonl
 smer status --segment
 smer doctor
 smer daemon
 smer automation digest enable --at 18:00
 smer automation pulse enable --every 5m
+smer automation context enable
+smer context
 ```
 
 Every command accepts `--home PATH` and `--json`. JSON responses use:
@@ -128,6 +134,16 @@ smer stats --source codex --since 90d
 ```
 
 The daemon checks the inbox every ten minutes and only reprocesses a file when its size or modification time changes. Conversation ids are upserted, so a newer export updates existing ChatGPT sessions instead of multiplying snapshots. No ChatGPT or Codex token is required.
+
+claude.ai works the same way with its own export (Settings → Privacy → Export data):
+
+```sh
+smer providers enable claude
+cp ~/Downloads/claude-export.zip ~/.smer/imports/claude/
+smer providers run claude
+```
+
+Both importers also store each message you wrote as an `x-agent-prompt` event with its original timestamp.
 
 ## Event contract
 
@@ -179,6 +195,10 @@ Provider-specific endpoints can also be set in `~/.smer/config.toml`. Scan-heavy
 
 Cursor is enabled by default and reads completed `.jsonl` or `.txt` transcripts under `~/.cursor/projects/*/agent-transcripts/` with the same 16 MB cap used by other agents. Each session event includes user requests, the final outcome, changed and consulted file paths, shell commands, tool counts, and failures. File contents and diff bodies are excluded. Recent sessions are left alone until they have been idle for ten minutes.
 
+The `prompts` provider is enabled by default and builds on the archive. It reads each archived session log once per change and stores every prompt you typed as an `x-agent-prompt` event with its own timestamp, session id, and project. Tool results, harness reminders, slash-command output, subagent briefs, and relayed agent messages are skipped; prompts are bounded to 16 KB and redacted like any other event. Find them with `smer search "QUERY" --kind x-agent-prompt`; `smer backfill prompts` indexes the whole archive at once.
+
+Browser capture needs read access to the browser's own profile directory. When macOS denies it, the provider turns unhealthy with the remedy in its error: grant the smer binary Full Disk Access, or run `smer providers disable browser`.
+
 The `archive` provider is enabled by default. Every ten minutes it copies agent logs that have been idle for ten minutes into `~/.smer/archive/<provider>/…`, compressed with zstd and mirroring the source layout. That covers Claude Code sessions, subagents, and spilled tool results, Codex rollouts (including Codex's own `.jsonl.zst` files, cloned as-is), and Cursor agent transcripts. Copies are never deleted, so a session stays readable after its tool prunes the original. Daemon runs archive at most 256 MB of source per run; `smer backfill archive` copies everything at once. `smer show EVENT_ID` adds `meta.archive_path` for sessions with a copy; read one with `zstd -dc PATH`. The archive is raw and unredacted, has no size cap, and is turned off with `smer providers disable archive`.
 
 Figma is enabled by default on macOS and polls `~/Library/Application Support/Figma/settings.json` every two minutes. It emits an `x-figma-file` event when a recent document's desktop `editedAt` marker advances. Events include the title, editor type, clean file/node link, and activity timestamps; transient viewport/session parameters, signed thumbnail URLs, and design contents are never stored. Because this is a private desktop schema rather than a supported Figma API, schema changes produce a provider warning instead of stopping the daemon. The marker can reflect document activity rather than a confirmed autosave by the current user.
@@ -221,6 +241,14 @@ Setup installs `~/.smer/CLAUDE.md` and four command prompts:
 - `mine.md`: at least three ranked, evidence-backed content candidates.
 - `retro.md`: no more than three concrete workflow changes backed by event ids.
 - `new-provider.md`: choose an adapter, write a small provider, validate, run, retrieve, and diagnose.
+
+`smer context` prints a short re-entry packet for the project that owns the current directory: recent agent sessions, the latest substantive requests, and unfinished git state, each with an event id. To have Claude Code and Codex receive it at the start of every session:
+
+```sh
+smer automation context enable
+```
+
+This adds one SessionStart hook to `~/.claude/settings.json` and `~/.codex/hooks.json`, leaves existing hooks alone, and is undone with `smer automation context disable`. The hook prints nothing for directories that map to no project.
 
 From a stable source checkout, install the command prompts as per-file symlinks so repository updates become active immediately:
 
@@ -275,7 +303,7 @@ This boundary is deliberate: smer captures and structures; the user's agent does
 
 ## Privacy and budgets
 
-The home directory is forced to mode `700`; config, prompts, and spool files use `600`. Redaction covers common API tokens, GitHub and AWS credentials, JWTs, valid card shapes, non-allowlisted emails, high-entropy tokens, and values adjacent to discovered env key names. `smer doctor` checks database integrity, FTS parity, WAL, provider health, daemon heartbeat, Codex log permissions, likely config secrets, daemon RSS, and estimated 24-hour writes.
+The home directory is forced to mode `700`; config, prompts, and spool files use `600`. Redaction covers common API tokens, GitHub and AWS credentials, JWTs, valid card shapes, non-allowlisted emails, high-entropy tokens, and values adjacent to discovered env key names. `smer doctor` checks database integrity, FTS parity, WAL, provider health, capture staleness, archive coverage, daemon heartbeat, Codex log permissions, likely config secrets, daemon RSS, and estimated 24-hour writes.
 
 The session archive is the one place raw, unredacted content is stored: it mirrors agent logs already on disk, in `600` files, and sits outside the event write budget.
 

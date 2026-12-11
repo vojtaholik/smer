@@ -28,6 +28,13 @@ export interface ProviderRunResult {
 }
 
 type AgentProvider = "claude-code" | "codex" | "cursor";
+
+/** Changing a provider's prefix invalidates its log signatures, so every log still on disk is summarized again. */
+const SUMMARY_VERSION: Record<AgentProvider, string> = {
+  "claude-code": "session-only-v2:",
+  codex: "",
+  cursor: "cursor-context-v2:",
+};
 const AGENT_READ_CAP_BYTES = 4 * 1024 * 1024;
 
 export function importZshHistory(
@@ -238,7 +245,7 @@ export function scanClaude(
   since = Math.floor(Date.now() / 1000) - 30 * 86400,
 ): ProviderRunResult {
   const roots = [join(homedir(), ".claude", "projects")];
-  return scanAgentLogs(store, config, "claude-code", roots, (path) => extname(path) === ".jsonl", since);
+  return scanAgentLogs(store, config, "claude-code", roots, isClaudeSessionLog, since);
 }
 
 export function scanCodex(
@@ -344,6 +351,11 @@ export function scanCursorHistory(
   return result;
 }
 
+/** Subagent logs carry their parent's session id, so summarizing them would replace the parent's event. */
+export function isClaudeSessionLog(path: string): boolean {
+  return extname(path) === ".jsonl" && !path.includes(`${sep}subagents${sep}`);
+}
+
 export function isCursorTranscript(path: string): boolean {
   return path.includes(`${sep}agent-transcripts${sep}`) && [".jsonl", ".txt"].includes(extname(path));
 }
@@ -377,7 +389,7 @@ export function scanAgentLogs(
       result.scanned += 1;
       if (now - stats.mtimeMs < 10 * 60_000) continue;
       const signatureKey = `log_signature:${provider}:${createHash("sha1").update(path).digest("hex")}`;
-      const signature = `${provider === "cursor" ? "cursor-context-v2:" : ""}${stats.size}:${Math.floor(stats.mtimeMs)}`;
+      const signature = `${SUMMARY_VERSION[provider]}${stats.size}:${Math.floor(stats.mtimeMs)}`;
       if (store.setting(signatureKey) === signature) continue;
       let parsed: EventEnvelope | null;
       try {
@@ -752,6 +764,7 @@ export function scanBrowsers(
   } catch {
     cursors = {};
   }
+  let readable = 0;
   for (const path of historyPaths) {
     if (!existsSync(path)) continue;
     let cursor = cursors[path] || { time: 0, id: 0 };
@@ -793,9 +806,16 @@ export function scanBrowsers(
         countResult(result, event.duplicate);
       }
       cursors[path] = cursor;
+      readable += 1;
     } catch (error) {
       result.warnings.push(`${path}: ${error instanceof Error ? error.message : String(error)}`);
     }
+  }
+  if (result.warnings.length && !readable) {
+    const denied = result.warnings.some((warning) => /EPERM|EACCES/.test(warning));
+    throw new Error(
+      `No browser history could be read. ${denied ? "The system denied access to the browser's data; grant the smer binary Full Disk Access or run smer providers disable browser. " : ""}${result.warnings[0]}`,
+    );
   }
   result.cursor = JSON.stringify(cursors);
   return result;

@@ -39,8 +39,13 @@ function isCodexRollout(path: string): boolean {
   return basename(path).startsWith("rollout-") && /\.jsonl(?:\.zst)?$/.test(path);
 }
 
+/** Directory that mirrors one source root inside the archive. */
+export function archiveRoot(home: string, source: ArchiveSource): string {
+  return join(home, "archive", source.provider, basename(source.root));
+}
+
 function archivePath(home: string, source: ArchiveSource, path: string): string {
-  const target = join(home, "archive", source.provider, basename(source.root), relative(source.root, path));
+  const target = join(archiveRoot(home, source), relative(source.root, path));
   return path.endsWith(".zst") ? target : `${target}.zst`;
 }
 

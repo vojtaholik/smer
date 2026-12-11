@@ -14,6 +14,8 @@ export interface DoctorCheck {
   details?: unknown;
 }
 
+const STALE_AFTER_DAYS = 14;
+
 export interface StorageUsage {
   bytes: number;
   files: number;
@@ -148,6 +150,21 @@ export function doctor(store: Store, config: SmerConfig): { healthy: boolean; ch
       ...unhealthy.map((provider) => ({ id: provider.id, error: provider.error })),
       ...neverRun.map((provider) => ({ id: provider.id, status: "never-run" })),
     ],
+  });
+
+  const staleBefore = Math.floor(Date.now() / 1000) - STALE_AFTER_DAYS * 86400;
+  const sources = store.db
+    .query("SELECT source, count(*) AS count, max(ts) AS last FROM events GROUP BY source")
+    .all() as Array<{ source: string; count: number; last: number }>;
+  const enabledIds = new Set(providerChecks.map((provider) => provider.id));
+  const stale = sources.filter((row) => enabledIds.has(row.source) && row.count >= 20 && row.last < staleBefore);
+  checks.push({
+    id: "capture-staleness",
+    status: stale.length ? "warn" : "ok",
+    message: stale.length
+      ? `${stale.length} enabled provider(s) captured nothing in ${STALE_AFTER_DAYS} days: ${stale.map((row) => `${row.source} (last ${new Date(row.last * 1000).toISOString().slice(0, 10)})`).join(", ")}`
+      : `Every provider with history captured an event in the last ${STALE_AFTER_DAYS} days`,
+    details: stale.map((row) => ({ id: row.source, lastEvent: row.last, events: row.count })),
   });
 
   const permissions = codexPermissionWarnings();

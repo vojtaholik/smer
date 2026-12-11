@@ -46,13 +46,15 @@ Built-in and custom collectors share health and cursor state through [[src/provi
 
 Local collectors cover shell history, git reflogs and emit-on-change working-state metadata, bounded agent transcripts, Figma edit markers, saved asset metadata, and copy-then-read Chromium history. Cloud collectors use Keychain credentials.
 
-Agent transcript capture reads bounded head and tail slices, produces UTF-8 byte-bounded summaries and metadata, and skips unchanged artifacts by signature. One malformed or oversized artifact becomes a bounded warning rather than making its provider unhealthy; systemic store and runtime failures still propagate.
+Browser history is the one collector whose total failure is a provider failure: when no history file can be read, [[src/providers/local.ts#scanBrowsers]] throws so the provider turns unhealthy instead of reporting an empty, healthy run. macOS can deny another app's data to an unprivileged binary, and that denial names the Full Disk Access remedy.
+
+Agent transcript capture reads bounded head and tail slices, produces UTF-8 byte-bounded summaries and metadata, and skips unchanged artifacts by signature. Claude Code subagent logs carry their parent's session id, so [[src/providers/local.ts#isClaudeSessionLog]] keeps them out of session summaries; they are archived but never replace the parent's event. One malformed or oversized artifact becomes a bounded warning rather than making its provider unhealthy; systemic store and runtime failures still propagate.
 
 Claude, Codex, and Cursor own their raw source logs, and smer never deletes or rewrites them. Corpus summaries retain source pointers, [[architecture#Provider System#Session Archive]] keeps a full copy, and `smer doctor` reports external log growth and archive coverage.
 
 Git capture uses a durable two-repository-per-two-minutes round-robin sweep with per-project reflog cursors; explicit backfills still visit every repository. Working-state events record only branch, dirty-file count, ahead/behind counts, and stash depth. They never retain filenames, diffs, or file contents, and unchanged state does not emit another event.
 
-ChatGPT uses a private import inbox because its desktop cache is encrypted and smer does not call a private conversation API. The daemon polls `~/.smer/imports/chatgpt` for changed official export ZIPs or `conversations.json`; Codex remains bounded local JSONL capture.
+ChatGPT and claude.ai use private import inboxes because neither exposes a supported local conversation log and smer does not call private conversation APIs. The daemon polls `~/.smer/imports/chatgpt` and `~/.smer/imports/claude` for changed official export ZIPs or `conversations.json`. Each conversation becomes one upserted `agent_session` event and each message the user wrote becomes an `x-agent-prompt` event; Codex and Claude Code remain local JSONL capture.
 
 Figma polling reads recent-tab metadata from the desktop app's private `settings.json` and advances a per-file `editedAt` cursor. Events retain clean file/node links and timestamp metadata, but omit viewport state, session parameters, signed thumbnail URLs, and document contents. Missing or changed desktop state degrades to a warning because the schema is not a supported Figma API.
 
@@ -65,6 +67,16 @@ Slack capture prefers a read-only user OAuth token, covering all public conversa
 Slack sweeps prioritize unseen conversations, then rotate through at most 50 conversations per run with a durable index. Requests have a 15-second deadline and one bounded rate-limit retry, so workspace-wide context converges without wedging the daemon. Optional allowlists narrow capture; bot tokens remain membership-limited.
 
 Custom providers use declarative API polling or JSONL tails where possible. Executables are the escape hatch and disable after five consecutive failures.
+
+### Prompt Index
+
+The `prompts` provider reads archived session logs and stores every prompt the user typed as its own `x-agent-prompt` event, so search and timelines cover whole conversations, not only each session's bounded summary.
+
+[[src/providers/prompts.ts#indexAgentPrompts]] streams each archived `.jsonl.zst` once per change, decodes only rows that can hold a user prompt, and skips rows above 8 MB. A prompt carries its own timestamp, session id, cwd, and source-log path, is bounded to 16 KB, and passes through the same redaction and project attribution as every other event via [[src/providers/prompts.ts#ingestPrompt]].
+
+Only what the person wrote counts. Tool results, harness reminders, skill bodies, slash-command output, subagent briefs, relayed agent-to-agent messages, and any leading `<tag>…</tag>` block are dropped; a slash command keeps its name and arguments, and Codex's attached-file preamble is cut at the typed request. Messages typed while Claude Code was working are read from their queued-attachment rows.
+
+Prompt ids come from the source (Claude Code row uuid) or from timestamp plus text digest, so re-reading a grown log inserts only new prompts. Daemon runs stop after 64 MB of archived bytes and finish at least one file; `smer backfill prompts` reads everything. Prompt events never trigger the pulse.
 
 ### Session Archive
 
@@ -84,6 +96,8 @@ The CLI command router in [[src/cli.ts#main]] exposes source-aware search, timel
 
 The deterministic brief in [[src/brief.ts#buildBrief]] compares equal half-open windows, proposes bounded anomaly and open-loop candidates, and carries evidence event ids plus capture-health caveats in a versioned schema.
 
+`smer context` prints the re-entry packet from [[src/context.ts#buildReentryContext]] for the project that owns the current directory: up to five agent sessions and six substantive requests from the last 14 days, plus the latest git working state when it is dirty, ahead, or stashed. It is a few hundred bytes, cites event ids, and prints nothing when the directory maps to no project or the project has no recent work.
+
 Running the binary without a command opens [[src/tui.ts#runTui]], a full-screen terminal search interface with event detail and source deep links.
 
 `smer watch` opens a live terminal feed with daemon and provider health. The conditional pulse reports non-ambient events or health failures and persists its last window to avoid duplicate notifications.
@@ -102,6 +116,8 @@ The bundled `smer` skill gives Codex and Claude Code one shared query workflow f
 
 [[src/setup.ts#installGlobalAgentGuidance]] adds one marker-managed context block to the user's global Codex and Claude Code instruction files. It preserves unrelated instructions and tells agents to retrieve smer only when recent or private work context may matter.
 
+`smer automation context enable` adds a SessionStart hook to Claude Code and Codex through [[src/setup.ts#installContextHook]], so every new session opens with `smer context --hook` output as additional context. The hook is opt-in, leaves other hooks and settings untouched, is removed by `disable`, and stays silent on any error so it can never block a session.
+
 Ordinary browser-only ChatGPT and Claude sessions remain outside this local agent layer. They need a separately authenticated remote MCP or app bridge before they can safely receive equivalent guidance.
 
 The bundled `read-slack` skill triggers on ordinary Slack-reading requests across Codex/ChatGPT agent surfaces and Claude Code. It searches smer's corpus across conversations, while [[skills/read-slack/scripts/read-slack.ts#main]] uses the same Keychain credential for exact links and fresh named-channel context.
@@ -115,6 +131,8 @@ The bundled `add-smer-provider` skill documents adapter selection, Keychain cred
 All state lives under `~/.smer` with private permissions, no telemetry, no screen capture, and no macOS TCC permissions.
 
 Constitutional limits are under 100 MB daemon RSS, under 0.3 percent steady CPU, under 20 MB event writes per day, no timer below 60 seconds, under 5 seconds to search, and under 100 ms search at 100k events.
+
+`smer doctor` reports capture staleness: an enabled provider with at least 20 events and none in 14 days is flagged, which catches a collector that keeps running but silently stopped producing.
 
 The session archive sits outside the event write budget and outside redaction: it holds raw, unredacted copies of logs that already exist on the same disk, in `600` files under `700` directories. It grows with agent usage and has no size cap; `smer providers disable archive` opts out.
 

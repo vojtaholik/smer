@@ -151,7 +151,7 @@ function pulseHealthIssues(store: Store, config: SmerConfig, now: number): strin
 }
 
 function isNotableEvent(event: StoredEvent): boolean {
-  if (event.kind === "browser_visit") return false;
+  if (event.kind === "browser_visit" || event.kind === "x-agent-prompt") return false;
   if (event.source === "workspace" || event.kind === "x-project-discovered") return false;
   if (event.kind === "shell_cmd") return Number(event.meta.exit_code || 0) !== 0;
   return true;

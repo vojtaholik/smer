@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
@@ -12,15 +12,17 @@ import { drainSpool, spoolEvent } from "../src/spool.ts";
 import { scanWorkspaces } from "../src/providers/workspace.ts";
 import { BUILTIN_ADAPTERS, runProvider } from "../src/providers/index.ts";
 import { pollSlack } from "../src/providers/cloud.ts";
-import { importChatGPT, scanChatGPTInbox } from "../src/importers.ts";
-import { installAgentFiles, installGlobalAgentGuidance, setup } from "../src/setup.ts";
+import { importChatGPT, importClaude, scanChatGPTInbox, scanClaudeInbox } from "../src/importers.ts";
+import { contextHookFiles, contextHookStatus, installAgentFiles, installContextHook, installGlobalAgentGuidance, removeContextHook, setup } from "../src/setup.ts";
+import { buildReentryContext, renderReentryContext } from "../src/context.ts";
 import { doctor, sourceLogStorage } from "../src/doctor.ts";
 import { Database } from "bun:sqlite";
-import { scanAgentLogs, scanBrowsers, scanCursor, scanGit, scanGitWorkingState, importZshHistory } from "../src/providers/local.ts";
+import { isClaudeSessionLog, scanAgentLogs, scanBrowsers, scanCursor, scanGit, scanGitWorkingState, importZshHistory } from "../src/providers/local.ts";
 import { scanFigma } from "../src/providers/figma.ts";
 import { evaluatePulse, runPulse } from "../src/monitor.ts";
 import { scanAssets } from "../src/providers/assets.ts";
 import { archiveAgentLogs, archivePathForSource, archiveStatus } from "../src/providers/archive.ts";
+import { indexAgentPrompts } from "../src/providers/prompts.ts";
 import { buildBrief, briefLimits } from "../src/brief.ts";
 import { AGENT_COMMANDS, GLOBAL_AGENT_GUIDANCE } from "../src/prompts.ts";
 import { parseSlackMessageUrl, parseSlackSince } from "../skills/read-slack/scripts/read-slack.ts";
@@ -343,6 +345,41 @@ describe("providers, imports, setup, and CLI", () => {
     store.close();
   });
 
+  // @lat: [[tests#Import And Setup#Claude Export Import]]
+  test("imports a claude.ai export idempotently with one prompt event per human message", () => {
+    const home = tempHome();
+    const path = join(home, "conversations.json");
+    writeFileSync(path, JSON.stringify([
+      {
+        uuid: "conv-1",
+        name: "Pricing page critique",
+        created_at: "2026-07-01T10:00:00.000Z",
+        updated_at: "2026-07-01T10:30:00.000Z",
+        chat_messages: [
+          { uuid: "m1", sender: "human", created_at: "2026-07-01T10:00:00.000Z", text: "legacy text field", content: [{ type: "text", text: "Critique the toucan pricing table" }] },
+          { uuid: "m2", sender: "assistant", created_at: "2026-07-01T10:01:00.000Z", content: [{ type: "tool_use", name: "search" }, { type: "text", text: "The middle tier lacks an anchor" }] },
+          { uuid: "m3", sender: "human", created_at: "2026-07-01T10:20:00.000Z", text: "Now rewrite the macaw headline", content: [] },
+        ],
+      },
+      { uuid: "conv-empty", name: "Untitled", created_at: "2026-07-02T10:00:00.000Z", chat_messages: [] },
+    ]));
+    const store = new Store(home);
+    const first = importClaude(store, defaultConfig(), path);
+    expect(first).toMatchObject({ conversations: 2, inserted: 1, duplicates: 0, messages: 3, prompts: 2 });
+    expect(importClaude(store, defaultConfig(), path)).toMatchObject({ inserted: 0, duplicates: 1, prompts: 0 });
+    const session = searchEvents(store, "anchor", { source: "claude" })[0];
+    expect(session).toMatchObject({ kind: "agent_session", title: "Pricing page critique", ts: Date.parse("2026-07-01T10:30:00.000Z") / 1000 });
+    const prompt = searchEvents(store, "macaw", { kind: "x-agent-prompt" })[0];
+    expect(prompt).toMatchObject({ source: "claude", ts: Date.parse("2026-07-01T10:20:00.000Z") / 1000 });
+    expect(prompt.meta).toMatchObject({ session_id: "conv-1", conversation_id: "conv-1" });
+
+    const inbox = join(home, "imports", "claude");
+    writeFileSync(join(inbox, "conversations.json"), readFileSync(path));
+    expect(scanClaudeInbox(store, defaultConfig())).toMatchObject({ provider: "claude", scanned: 1, inserted: 0, duplicates: 1, warnings: [] });
+    expect(BUILTIN_ADAPTERS.claude).toBe("import-inbox");
+    store.close();
+  });
+
   test("runs a declarative custom log-tail provider incrementally", async () => {
     const home = tempHome();
     const log = join(home, "source.jsonl");
@@ -498,6 +535,150 @@ describe("providers, imports, setup, and CLI", () => {
     const second = await archiveAgentLogs(home, { sources, maxBytes: 1 });
     expect(second).toMatchObject({ inserted: 1, duplicates: 2, warnings: [] });
     expect(archiveStatus(home, sources)).toMatchObject({ files: 3, pending: 0 });
+  });
+
+  // @lat: [[tests#Provider Contracts#Prompt Index]]
+  test("indexes every typed prompt from archived logs and skips injected text", async () => {
+    const home = tempHome();
+    const old = new Date(Date.now() - 11 * 60_000);
+    const write = (path: string, rows: unknown[]): void => {
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, `${rows.map((row) => JSON.stringify(row)).join("\n")}\n`);
+      utimesSync(path, old, old);
+    };
+    const claudeRoot = join(home, "agent", "projects");
+    const claudeLog = join(claudeRoot, "slug", "session-a.jsonl");
+    const user = (uuid: string, content: unknown, extra: Record<string, unknown> = {}) => ({
+      type: "user", uuid, sessionId: "session-a", cwd: home, timestamp: "2026-07-14T08:00:00Z", message: { role: "user", content }, ...extra,
+    });
+    const claudeRows = [
+      user("u1", "Plan the checkout migration"),
+      user("u2", [{ type: "tool_result", content: "tool output mentioning zebra" }]),
+      user("u3", "Skill body the harness injected", { isMeta: true }),
+      user("u4", "<local-command-stdout>Set model</local-command-stdout>"),
+      user("u5", "<command-message>review</command-message>\n<command-name>/review</command-name>\n<command-args>the billing diff</command-args>"),
+      user("u6", "<command-name>/model</command-name>\n<command-args></command-args>"),
+      user("u7", [{ type: "text", text: "<system-reminder>ignore me</system-reminder>Rename the flamingo helper" }]),
+      user("u7b", "<hc from=\"t44\">Lead: another agent relaying work</hc>"),
+      user("u7c", "<pasted_content id=\"52d8\">\n<hc from=\"t14\">verify: relayed through a paste</hc>\n</pasted_content id=\"52d8\">"),
+      user("u7d", "<pasted_content id=\"77aa\">\nTypeError: quetzal is undefined\n</pasted_content id=\"77aa\">"),
+      { type: "attachment", uuid: "u8", sessionId: "session-a", cwd: home, timestamp: "2026-07-14T08:05:00Z", attachment: { type: "queued_command", prompt: "also add a pelican test", origin: { kind: "human" } } },
+      { type: "attachment", uuid: "u9", sessionId: "session-a", attachment: { type: "queued_command", prompt: "background task finished", origin: { kind: "task" } } },
+      { type: "assistant", uuid: "a1", sessionId: "session-a", message: { role: "assistant", content: [{ type: "text", text: "\"type\":\"user\" appears in assistant prose" }] } },
+    ];
+    write(claudeLog, claudeRows);
+    write(join(claudeRoot, "slug", "session-a", "subagents", "agent-1.jsonl"), [user("s1", "Subagent brief written by the agent", { isSidechain: true })]);
+
+    const codexRoot = join(home, "agent", "sessions");
+    write(join(codexRoot, "2026", "rollout-2026-07-14-codex-1.jsonl"), [
+      { timestamp: "2026-07-14T09:00:00Z", type: "session_meta", payload: { id: "codex-1", cwd: home } },
+      { timestamp: "2026-07-14T09:00:01Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "# AGENTS.md instructions for /repo" }, { type: "input_text", text: "<environment_context>\n<cwd>/repo</cwd>\n</environment_context>" }] } },
+      { timestamp: "2026-07-14T09:00:02Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "<image name=[Image #1]>" }, { type: "input_image", image_url: "data:image/png;base64,AAAA" }, { type: "input_text", text: "</image>" }, { type: "input_text", text: "<in-app-browser-context>tab state</in-app-browser-context>\n# Files mentioned by the user:\n## shot.png\n## My request for Codex:\nMatch the heron mockup" }] } },
+      { timestamp: "2026-07-14T09:00:03Z", type: "response_item", payload: { type: "message", role: "developer", content: [{ type: "input_text", text: "developer note" }] } },
+    ]);
+
+    const cursorRoot = join(home, "agent", "cursor");
+    write(join(cursorRoot, "proj", "agent-transcripts", "chat-1.jsonl"), [
+      { role: "user", message: { content: [{ type: "text", text: "<user_query>\nTighten the ibis spacing\n</user_query>" }] } },
+      { role: "assistant", message: { content: [{ type: "text", text: "Done" }] } },
+    ]);
+
+    const sources = [
+      { provider: "claude-code", root: claudeRoot, matches: (path: string) => path.endsWith(".jsonl") },
+      { provider: "codex", root: codexRoot, matches: (path: string) => path.endsWith(".jsonl") },
+      { provider: "cursor", root: cursorRoot, matches: (path: string) => path.endsWith(".jsonl") },
+    ];
+    const store = new Store(home);
+    store.upsertProject({ name: "prompt-fixture", path: home, domains: [], keywords: [] });
+    const config = defaultConfig();
+    await archiveAgentLogs(home, { sources });
+
+    const bounded = await indexAgentPrompts(store, config, { sources, maxBytes: 1 });
+    expect(bounded).toMatchObject({ scanned: 3, inserted: 5 });
+    expect(bounded.warnings[0]).toContain("2 file(s) deferred");
+    const first = await indexAgentPrompts(store, config, { sources });
+    expect(first).toMatchObject({ scanned: 3, inserted: 2, warnings: [] });
+
+    const prompts = store.db
+      .query("SELECT source, title, project, meta FROM events WHERE kind = 'x-agent-prompt' ORDER BY source, id")
+      .all() as Array<{ source: string; title: string; project: string | null; meta: string }>;
+    expect(prompts.map((row) => `${row.source}: ${row.title}`)).toEqual([
+      "claude-code: Plan the checkout migration",
+      "claude-code: /review the billing diff",
+      "claude-code: Rename the flamingo helper",
+      "claude-code: <pasted_content id=\"77aa\"> TypeError: quetzal is undefined </pasted_content id=\"77aa\">",
+      "claude-code: also add a pelican test",
+      "codex: Match the heron mockup",
+      "cursor: Tighten the ibis spacing",
+    ]);
+    expect(prompts.every((row) => row.project === "prompt-fixture" || row.source === "cursor")).toBe(true);
+    expect(JSON.parse(prompts[0].meta)).toMatchObject({ session_id: "session-a", cwd: home, jsonl_path: claudeLog });
+    expect(JSON.parse(prompts[5].meta).session_id).toBe("codex-1");
+    expect(searchEvents(store, "flamingo", { kind: "x-agent-prompt" })).toHaveLength(1);
+    expect(searchEvents(store, "zebra")).toHaveLength(0);
+
+    expect(await indexAgentPrompts(store, config, { sources })).toMatchObject({ scanned: 3, inserted: 0, duplicates: 0 });
+    write(claudeLog, [...claudeRows, user("u10", "Ship the kingfisher fix")]);
+    const later = new Date(old.getTime() + 5_000);
+    utimesSync(claudeLog, later, later);
+    await archiveAgentLogs(home, { sources });
+    expect(await indexAgentPrompts(store, config, { sources })).toMatchObject({ inserted: 1, duplicates: 5 });
+    store.close();
+  });
+
+  // @lat: [[tests#Provider Contracts#Subagent Log Isolation]]
+  test("keeps Claude subagent logs from replacing their parent session", () => {
+    const home = tempHome();
+    const logs = join(home, "projects", "slug");
+    mkdirSync(join(logs, "parent", "subagents"), { recursive: true });
+    const row = (text: string) => JSON.stringify({ timestamp: "2026-07-14T08:00:00Z", sessionId: "parent", type: "user", message: { role: "user", content: text } });
+    const old = new Date(Date.now() - 11 * 60_000);
+    for (const [path, text] of [
+      [join(logs, "parent.jsonl"), "Parent asked about ospreys"],
+      [join(logs, "parent", "subagents", "agent-1.jsonl"), "Subagent searched for herons"],
+    ]) {
+      writeFileSync(path, row(text));
+      utimesSync(path, old, old);
+    }
+    const store = new Store(home);
+    const result = scanAgentLogs(store, defaultConfig(), "claude-code", [join(home, "projects")], isClaudeSessionLog, 0);
+    expect(result.inserted).toBe(1);
+    expect(searchEvents(store, "ospreys")).toHaveLength(1);
+    expect(searchEvents(store, "herons")).toHaveLength(0);
+    store.close();
+  });
+
+  // @lat: [[tests#Provider Contracts#Unreadable Browser History]]
+  test("fails the browser provider when no history file can be read", () => {
+    const home = tempHome();
+    const history = join(home, "History");
+    writeFileSync(history, "locked");
+    chmodSync(history, 0o000);
+    const store = new Store(home);
+    expect(() => scanBrowsers(store, defaultConfig(), [history])).toThrow(/No browser history could be read.*Full Disk Access/);
+    expect(scanBrowsers(store, defaultConfig(), [join(home, "missing")]).warnings).toEqual([]);
+    store.close();
+  });
+
+  // @lat: [[tests#Runtime Contract#Capture Staleness]]
+  test("doctor flags an enabled provider that stopped producing events", () => {
+    const home = tempHome();
+    const store = new Store(home);
+    const config = { ...defaultConfig(), enabledProviders: ["shell", "git", "figma"] };
+    const now = Math.floor(Date.now() / 1000);
+    const insert = (source: string, kind: string, count: number, ts: number): void => {
+      for (let index = 0; index < count; index += 1) {
+        store.insertEvent({ ts: ts + index, source, kind: kind as "shell_cmd", project: null, title: `${source} ${index}`, text: "", meta: {} });
+      }
+    };
+    insert("shell", "shell_cmd", 25, now - 40 * 86400);
+    insert("git", "git_commit", 25, now - 3600);
+    insert("figma", "x-figma-file", 3, now - 40 * 86400);
+    insert("browser", "browser_visit", 25, now - 40 * 86400);
+    const check = doctor(store, config).checks.find((item) => item.id === "capture-staleness")!;
+    expect(check.status).toBe("warn");
+    expect((check.details as Array<{ id: string }>).map((item) => item.id)).toEqual(["shell"]);
+    store.close();
   });
 
   // @lat: [[tests#Provider Contracts#Bounded Agent Artifacts]]
@@ -1035,6 +1216,69 @@ describe("providers, imports, setup, and CLI", () => {
     ]);
     expect(help.exitCode).toBe(0);
     expect(help.stdout.toString()).toContain("--channel NAME_OR_ID");
+  });
+
+  // @lat: [[tests#Runtime Contract#Re-entry Context]]
+  test("re-entry context lists recent sessions, requests, and unfinished git state for the cwd project only", () => {
+    const home = tempHome();
+    const projectPath = join(home, "work", "heron-app");
+    const store = new Store(home);
+    store.upsertProject({ name: "heron-app", path: projectPath, domains: [], keywords: [] });
+    store.upsertProject({ name: "other-app", path: join(home, "work", "other-app"), domains: [], keywords: [] });
+    const now = 1_800_000_000;
+    const add = (project: string, kind: string, title: string, ageSeconds: number, meta: Record<string, unknown> = {}): number =>
+      store.insertEvent({ ts: now - ageSeconds, source: "claude-code", kind: kind as "agent_session", project, title, text: title, meta })!;
+    const session = add("heron-app", "agent_session", "Rebuild the heron checkout flow", 7200);
+    add("heron-app", "agent_session", "Ancient session outside the window", 30 * 86400);
+    const ask = add("heron-app", "x-agent-prompt", "Make the heron total update when the coupon changes", 3600);
+    add("heron-app", "x-agent-prompt", "ok do it", 1800);
+    add("other-app", "x-agent-prompt", "Unrelated request in another project", 600);
+    const state = add("heron-app", "x-git-state", "heron-app: checkout · 3 dirty", 5 * 86400, { dirty_files: 3, ahead: 0, stash_count: 0 });
+
+    const context = buildReentryContext(store, join(projectPath, "src"), now)!;
+    expect(context.project).toBe("heron-app");
+    expect(context.sessions.map((item) => item.id)).toEqual([session]);
+    expect(context.asks.map((item) => item.id)).toEqual([ask]);
+    expect(context.workingState?.id).toBe(state);
+    const text = renderReentryContext(context, now);
+    expect(text).toContain(`- #${session} 2h ago claude-code: Rebuild the heron checkout flow`);
+    expect(text).toContain(`- #${state} 5d ago: heron-app: checkout · 3 dirty`);
+    expect(text).not.toContain("Unrelated request");
+    expect(text).not.toContain("ok do it");
+    expect(Buffer.byteLength(text)).toBeLessThan(4096);
+
+    add("heron-app", "x-git-state", "heron-app: main · clean", 60, { dirty_files: 0, ahead: 0, stash_count: 0 });
+    expect(buildReentryContext(store, projectPath, now)!.workingState).toBeNull();
+    store.upsertProject({ name: "quiet-app", path: join(home, "work", "quiet-app"), domains: [], keywords: [] });
+    expect(buildReentryContext(store, join(home, "work", "quiet-app"), now)).toBeNull();
+    expect(buildReentryContext(store, join(home, "elsewhere"), now)).toBeNull();
+    store.close();
+  });
+
+  // @lat: [[tests#Import And Setup#Context Hook Install]]
+  test("context hook install is idempotent, reversible, and preserves other hooks and settings", () => {
+    const userHome = tempHome();
+    const claude = join(userHome, ".claude", "settings.json");
+    mkdirSync(dirname(claude), { recursive: true });
+    const existing = { matcher: "startup", hooks: [{ type: "command", command: "bash state.sh session", timeout: 10 }] };
+    writeFileSync(claude, JSON.stringify({ model: "fable", hooks: { SessionStart: [existing], Stop: [{ hooks: [{ type: "command", command: "notify" }] }] } }));
+    const files = contextHookFiles(userHome);
+
+    expect(contextHookStatus(files).map((item) => item.installed)).toEqual([false, false]);
+    installContextHook(files);
+    const status = installContextHook(files);
+    expect(status).toMatchObject([{ agent: "claude-code", installed: true }, { agent: "codex", installed: false }]);
+    expect(existsSync(join(userHome, ".codex"))).toBe(false);
+    const installed = JSON.parse(readFileSync(claude, "utf8"));
+    expect(installed.model).toBe("fable");
+    expect(installed.hooks.Stop).toHaveLength(1);
+    expect(installed.hooks.SessionStart).toHaveLength(2);
+    expect(installed.hooks.SessionStart[0]).toEqual(existing);
+    expect(installed.hooks.SessionStart[1].hooks[0]).toMatchObject({ type: "command", timeout: 10 });
+    expect(installed.hooks.SessionStart[1].hooks[0].command.endsWith(" context --hook")).toBe(true);
+
+    expect(removeContextHook(files)[0].installed).toBe(false);
+    expect(JSON.parse(readFileSync(claude, "utf8")).hooks).toEqual({ SessionStart: [existing], Stop: [{ hooks: [{ type: "command", command: "notify" }] }] });
   });
 
   // @lat: [[tests#Runtime Contract#Conditional Pulse]]

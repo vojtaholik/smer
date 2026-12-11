@@ -28,6 +28,20 @@ Quiet agent logs become private zstd copies that decompress to the exact source 
 
 An archive run stops once its source-byte budget is spent yet always completes at least one file, reports the deferred count, and finishes the backlog on later runs.
 
+### Prompt Index
+
+Archived Claude Code, Codex, and Cursor logs yield one event per typed prompt, including mid-turn messages and slash-command arguments, while tool results, injected blocks, relayed agent pastes, and subagent briefs are skipped.
+
+The fixture also proves cwd attribution, prompt-only search, a byte budget that defers files to the next run, and that re-reading a grown log inserts only the new prompt.
+
+### Subagent Log Isolation
+
+A Claude Code subagent log that shares its parent's session id is not summarized, so the parent session event keeps its own content.
+
+### Unreadable Browser History
+
+When every existing browser history file fails to open, the scan throws with the access remedy so the provider becomes unhealthy; a missing history file stays a quiet no-op.
+
 ### Slack User Context
 
 A read-only Slack user token captures non-member public channels, private conversations, DMs, human-readable authors, rich message metadata, and encountered thread replies while preserving pagination and per-conversation cursors.
@@ -68,6 +82,14 @@ ChatGPT conversation ids upsert across manual and inbox imports, and unchanged i
 
 Legacy database fixtures verify that a renamed binary opens `smem.db` rather than silently creating an empty `smer.db`. LaunchAgent and shell compatibility remain bounded migration behavior.
 
+### Claude Export Import
+
+A claude.ai export becomes one upserted session per conversation with text from content blocks or the legacy text field, plus one prompt event per human message; re-imports and the inbox scan add nothing new.
+
+### Context Hook Install
+
+Installing the SessionStart context hook twice leaves one entry, keeps existing hooks and unrelated settings, skips agents that are not installed, and removal restores the original hooks.
+
 ### Agent Command Links
 
 Source installs link every maintained command prompt to the checkout, preserve valid links during fallback runs, and keep embedded copies synchronized for standalone binaries.
@@ -99,6 +121,14 @@ Post-GC RSS below 100 MB continues the current process, while reaching the ceili
 ### Source Log Retention
 
 Diagnostics measure external agent-log count, total bytes, and the largest artifact without reading content or mutating source history.
+
+### Capture Staleness
+
+Diagnostics warn about an enabled provider with a real event history and nothing in 14 days, and stay quiet for active, sparse, or disabled providers.
+
+### Re-entry Context
+
+The re-entry packet contains only the cwd project's recent sessions, substantive requests, and unfinished git state, cites event ids, stays small, and is empty for unknown directories or quiet projects.
 
 ### Brief Contract
 
